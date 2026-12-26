@@ -1,8 +1,6 @@
 # ProtoKV Reproduction
 
-An independent implementation of [*ProtoKV: Streaming Video Understanding under Delayed Query with Summary-State Memory*](https://arxiv.org/abs/2606.26762v1) by Le Tu Ngoc Minh, Jinyeong Lim and Dongsu Han.
-
-Can a model answer questions about earlier scenes after the evidence has left its sliding window? This project compares ProtoKV with sliding window attention (SWA) at matched visual token budgets. I implemented Algorithms 1–4 from the paper and evaluated the two methods on the same inputs within each comparison.
+An independent implementation of [*ProtoKV: Streaming Video Understanding under Delayed Query with Summary-State Memory*](https://arxiv.org/abs/2606.26762v1).
 
 **Main finding.** I could not reproduce the reported advantage over SWA in the delayed-query experiments. In the 30-minute RVS-Ego comparison below, ProtoKV answered 22.8% of questions correctly and SWA answered 58.7%. The results apply to this implementation and the tested subsets. Sample selection, preprocessing and grading differ from the original evaluation.
 
@@ -38,12 +36,6 @@ The demo streams 16 tokens into a six-token budget. The last two tokens remain i
 | Sensitivity | [run_sensitivity.py](scripts/run_sensitivity.py) | Pseudo-token count, update parameters and position anchors |
 
 The [experiment guide](docs/experiments.md) explains how to prepare data, run inference and interpret the results. The repository includes aggregate measurements from the original reproduction runs. Obtain the benchmark data and model weights separately from their providers. The scripts write outputs locally.
-
-## How the memory works
-
-For each layer and KV head, ProtoKV keeps a window of recent key–value pairs. When a visual token leaves the window, the algorithm incorporates its information into a prototype. Each prototype stores key and value centres, a token count and residual statistics. At query time it reconstructs a fixed number of pseudo-tokens per prototype.
-
-The visual budget is `W + K × S`, where `W` is the window size, `K` is the number of prototypes and `S` is the number of pseudo-tokens per prototype. The [4k](config/repro-baseline-4k.json) and [24k](config/repro-baseline-24k.json) files specify the exact experimental settings. The class defaults differ from these configurations for maintenance, slot reuse and position anchoring.
 
 ## Reference and attribution
 
