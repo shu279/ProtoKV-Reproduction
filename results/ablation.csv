@@ -1,0 +1,6 @@
+benchmark,model,budget_tokens,delay_minutes,method,questions,accuracy_pct,mean_answer_nll,severe_outputs
+RVS-Ego,LLaVA-OV-7B,24000,30,SWA,36,55.6,0.897,0
+RVS-Ego,LLaVA-OV-7B,24000,30,ProtoKV,36,0.0,12.947,36
+RVS-Ego,LLaVA-OV-7B,24000,30,without_residuals,36,0.0,12.466,36
+RVS-Ego,LLaVA-OV-7B,24000,30,without_continuity,36,0.0,12.639,36
+RVS-Ego,LLaVA-OV-7B,24000,30,without_mass_bias,36,47.2,0.956,0
