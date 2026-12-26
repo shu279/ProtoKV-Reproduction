@@ -8,7 +8,7 @@ An independent implementation of [*ProtoKV: Streaming Video Understanding under 
 
 [Reproduction report](docs/reproduction-report.md) · [Run the experiments](docs/experiments.md) · [Core implementation](src/attention_prototype/protokv.py) · [Aggregate results](results/accuracy.csv)
 
-## Try it on CPU
+## Demo
 
 Use Python 3.10–3.13. The commands below assume a POSIX shell and Python 3.12. They install the package into an isolated environment. The demo and tests use synthetic inputs and small randomly initialised models. They require no video dataset, model download, GPU or experiment-tracking account.
 
@@ -24,7 +24,7 @@ python -m pytest -q
 
 The demo streams 16 tokens into a six-token budget. The last two tokens remain intact. Two prototypes summarise the other 14 tokens and each contributes two pseudo-tokens. The script checks that the attention bias equals the log of each prototype’s mass and that querying the memory leaves the stored state unchanged.
 
-## What you can run
+## Experiments
 
 | Experiment | Entry point | What it measures |
 | --- | --- | --- |
@@ -40,5 +40,3 @@ The [experiment guide](docs/experiments.md) explains how to prepare data, run in
 ## Reference and attribution
 
 Le Tu Ngoc Minh, Jinyeong Lim and Dongsu Han. *ProtoKV: Streaming Video Understanding under Delayed Query with Summary-State Memory*. [arXiv:2606.26762v1](https://arxiv.org/abs/2606.26762v1), 2026.
-
-This is an independent research project. The original paper’s authors did not produce this implementation. See [upstream references](docs/experiments.md#upstream-references) for the sources of the evaluation protocols and prompts.
