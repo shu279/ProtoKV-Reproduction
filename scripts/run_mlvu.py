@@ -41,6 +41,15 @@ for _p in (str(REPO_SRC), str(SCRIPTS_DIR)):
         sys.path.insert(0, _p)
 
 import attention_prototype.delayed_query_eval as dqe
+from attention_prototype.checkpoint_guardrails import (
+    append_launch_provenance,
+    build_expected_plan,
+    compute_effective_max_new_tokens,
+    compute_run_identity,
+    validate_checkpoint_for_resume,
+    verify_plan_completeness,
+    write_checkpoint_atomic,
+)
 from attention_prototype.delayed_query_audit import assert_uniform_sample_ids
 from attention_prototype.delayed_query_eval import (
     _exact_mcnemar_p,
@@ -1060,11 +1069,99 @@ def run_backbone_evaluation(
     backbone_dir.mkdir(parents=True, exist_ok=True)
     atomic_json(backbone_dir / "manifest_offline.json", manifest)
 
-    # Check which episodes still need work
-    pending_episodes = [
-        ep for ep in episodes
-        if any(not _checkpoint_path(output_dir, backbone_key, m, ep["video_id"]).exists() for m in modes)
-    ]
+    # Compute canonical identity_sha256 per mode for strict resume validation.
+    tok_meta = compute_effective_max_new_tokens(episodes, base_default=DEFAULT_MAX_NEW_TOKENS, override=None)
+    identity_by_mode: dict[str, str] = {}
+    for m in modes:
+        if m == "full_kv":
+            m_cfg_id = make_experiment_config(
+                backbone_key, near_tokens=raw_token_cap,
+                min_pixels=min_pixels, max_pixels=max_pixels,
+                device=device, dtype=dtype, cache_dir=cache_dir,
+            )
+            mem_cfg_id: Any = None
+            b_tokens = raw_token_cap
+            alts_id: Sequence[str] = ()
+        else:
+            b_key = "3k" if m.endswith("_3k") else "6k"
+            b_spec = BUDGET_SPECS[b_key]
+            is_proto = m.startswith("protokv_")
+            mem_cfg_id = make_unmodified_protokv_config(
+                b_key,
+                maintenance_unit=maintenance_unit,
+                reseed_on_merge=reseed_on_merge,
+                anchor_mode=anchor_mode,
+            ) if is_proto else None
+            b_tokens = b_spec["protokv_context_tokens"] if is_proto else b_spec["swa_near_tokens"]
+            m_cfg_id = make_experiment_config(
+                backbone_key,
+                near_tokens=b_spec["swa_near_tokens"] if not is_proto else b_tokens,
+                min_pixels=min_pixels,
+                max_pixels=max_pixels,
+                device=device,
+                dtype=dtype,
+                cache_dir=cache_dir,
+            )
+            alts_id = alt_mass_bias_modes if is_proto else ()
+        _, mode_sha = compute_run_identity(
+            runner="run_mlvu",
+            stage=backbone_key,
+            mode=m,
+            manifest_path_or_dict=manifest,
+            episodes=episodes,
+            delays=[0.0],
+            model_config=m_cfg_id,
+            memory_config=mem_cfg_id,
+            seed=m_cfg_id.seed,
+            fps=fps,
+            preprocessing_mode="infinipot_49920_offline",
+            raw_token_cap=raw_token_cap,
+            resolution={"min_pixels": min_pixels, "max_pixels": max_pixels},
+            budget_tokens=b_tokens,
+            prompt_style=str(manifest.get("prompt_style", "official")),
+            base_max_new_tokens=tok_meta["base_default_max_new_tokens"],
+            effective_max_new_tokens=tok_meta["effective_max_new_tokens_values"],
+            alt_mass_bias_modes=alts_id,
+            extra_code_paths=[Path(__file__)],
+            extra={"backbone_key": backbone_key, "full_kv_chunk_units": full_kv_chunk_units},
+        )
+        identity_by_mode[m] = mode_sha
+
+    append_launch_provenance(
+        backbone_dir / "run_provenance.json",
+        {
+            "backbone_key": backbone_key,
+            "model_id": BACKBONE_SPECS[backbone_key]["model_id"],
+            "modes": list(modes),
+            "fps": float(fps),
+            "min_pixels": int(min_pixels),
+            "max_pixels": int(max_pixels),
+            "raw_token_cap": int(raw_token_cap),
+            "alt_mass_bias_modes": list(alt_mass_bias_modes),
+            "active_video_ids": [str(ep["video_id"]) for ep in episodes],
+            "identity_sha256_by_mode": identity_by_mode,
+            **tok_meta,
+            "environment": environment(),
+        },
+    )
+
+    # Validate existing checkpoints strictly; never reuse stale, corrupt, or legacy unhashed files.
+    pending_episodes = []
+    for ep in episodes:
+        vid = str(ep["video_id"])
+        needs_work = False
+        for m in modes:
+            ckpt = _checkpoint_path(output_dir, backbone_key, m, vid)
+            existing = validate_checkpoint_for_resume(
+                ckpt,
+                identity_by_mode[m],
+                expected_video_id=vid,
+                expected_mode=m,
+            )
+            if existing is None:
+                needs_work = True
+        if needs_work:
+            pending_episodes.append(ep)
 
     if pending_episodes:
         own_backend = backend is None
@@ -1116,7 +1213,12 @@ def run_backbone_evaluation(
                     mode_times: list[str] = []
                     for mode in modes:
                         ckpt = _checkpoint_path(output_dir, backbone_key, mode, vid)
-                        if ckpt.exists():
+                        if validate_checkpoint_for_resume(
+                            ckpt,
+                            identity_by_mode[mode],
+                            expected_video_id=vid,
+                            expected_mode=mode,
+                        ) is not None:
                             continue
                         t_m = time.perf_counter()
 
@@ -1217,7 +1319,7 @@ def run_backbone_evaluation(
                         res["checkpoint_sha256"] = hashlib.sha256(
                             json.dumps(res["records"], sort_keys=True, ensure_ascii=False).encode("utf-8")
                         ).hexdigest()
-                        atomic_json(ckpt, res)
+                        write_checkpoint_atomic(ckpt, res, identity_sha256=identity_by_mode[mode])
                         mode_times.append(f"{mode}={time.perf_counter() - t_m:.1f}s")
                         gc.collect()
                         if backend.device.type == "cuda":
@@ -1253,10 +1355,20 @@ def consolidate_backbone_records(
     expected_sids = sorted(
         str(q["sample_id"]) for ep in manifest["episodes"] for q in ep["questions"]
     )
+    expected_ckpt_names = {f"{_safe_name(ep['video_id'])}.json" for ep in manifest["episodes"]}
     all_rows: list[dict[str, Any]] = []
     timing_by_mode: dict[str, dict[str, Any]] = {}
+    diag_modes_by_base: dict[str, list[str]] = {}
 
     for mode in modes:
+        mode_ckpt_dir = output_dir / backbone_key / "checkpoints" / mode
+        if mode_ckpt_dir.exists():
+            disk_names = {p.name for p in mode_ckpt_dir.glob("*.json")}
+            unexpected = sorted(disk_names - expected_ckpt_names)
+            if unexpected:
+                raise ValueError(
+                    f"[run_mlvu] Unexpected/stale checkpoint JSON(s) in {mode_ckpt_dir}: {unexpected[:5]}"
+                )
         mode_rows: list[dict[str, Any]] = []
         tot_units = 0
         tot_ingest = 0.0
@@ -1287,7 +1399,25 @@ def consolidate_backbone_records(
             "total_memory_update_seconds": round(tot_update, 2),
             "sec_per_unit": round(tot_ingest / max(1, tot_units), 4),
         }
-        all_rows.extend(_expand_alt_mass_bias_records(mode_rows))
+        expanded_mode_rows = _expand_alt_mass_bias_records(mode_rows)
+        alt_names = sorted({str(r["mode"]) for r in expanded_mode_rows if str(r["mode"]) != mode})
+        if alt_names:
+            diag_modes_by_base[mode] = alt_names
+        all_rows.extend(expanded_mode_rows)
+
+    expected_keys = build_expected_plan(
+        manifest["episodes"],
+        modes=modes,
+        delays_override=[0.0],
+        zero_delay_only_modes=tuple(modes),
+        diagnostic_modes_by_base=diag_modes_by_base,
+    )
+    verify_plan_completeness(
+        all_rows,
+        expected_keys,
+        strict=True,
+        context=f"run_mlvu:{backbone_key}",
+    )
 
     # Verify uniform sample_ids across all modes
     assert_uniform_sample_ids(all_rows)

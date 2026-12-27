@@ -285,6 +285,8 @@ def map_checkpoints_to_units(
     """Map every (question, delay) pair to the latest strictly causal temporal unit."""
     sampled_ts = [float(t) for t in prepared.metadata["sampled_timestamps_seconds"]]
     n_units = int(prepared.units)
+    if not sampled_ts or n_units <= 0:
+        raise ValueError("Cannot map checkpoints: prepared video contains zero temporal units/frames.")
     unit_end_times: list[float] = []
     for u in range(n_units):
         last_frame_idx = min((u + 1) * temporal_patch_size - 1, len(sampled_ts) - 1)
@@ -299,14 +301,11 @@ def map_checkpoints_to_units(
             # Strictly causal: every frame inside unit u must have timestamp <= tq.
             valid_units = [u for u, end_t in enumerate(unit_end_times) if end_t <= tq + 1e-6]
             if not valid_units:
-                # Edge case: tq < timestamp of frame 1 (e.g., t0 = 2s at 0.5 fps).
-                # Only allow unit 0 if frame 0 <= tq and frame 1 <= tq + 1/fps.
-                if sampled_ts[0] <= tq + 1e-6:
-                    unit_idx = 0
-                else:
-                    raise ValueError(f"No causal unit available for {q['sample_id']} at tq={tq}s")
-            else:
-                unit_idx = valid_units[-1]
+                raise ValueError(
+                    f"No causal unit available for {q['sample_id']} at tq={tq}s "
+                    f"(earliest unit_end_seconds={unit_end_times[0]}s; strict causality requires unit_end_seconds <= tq)."
+                )
+            unit_idx = valid_units[-1]
             schedule[unit_idx].append((q, d, tq))
     return dict(schedule), unit_end_times
 

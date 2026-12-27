@@ -26,6 +26,15 @@ if str(REPO_SRC) not in sys.path:
 import numpy as np
 import torch
 
+from attention_prototype.checkpoint_guardrails import (
+    append_launch_provenance,
+    build_expected_plan,
+    compute_effective_max_new_tokens,
+    compute_run_identity,
+    validate_checkpoint_for_resume,
+    verify_plan_completeness,
+    write_checkpoint_atomic,
+)
 from attention_prototype.delayed_query_audit import (
     audit_question,
     exact_mcnemar_p,
@@ -832,22 +841,99 @@ def build_stratified_spot_check_sample(
 # ---------------------------------------------------------------------------
 # 5. Record flattening & THREE-track statistical aggregation
 
+_ALT_STRIP_EXACT_FIELDS: frozenset[str] = frozenset({
+    "prediction",
+    "answer_nll",
+    "nll",
+    "choice_prediction",
+    "choice_nlls",
+    "strict_correct",
+    "official_correct",
+    "parsed_answer",
+    "lead_parsed_answer",
+    "nll_choice_correct",
+    "token_f1",
+    "rouge_l_f1",
+    "exact_match",
+    "normalized_exact",
+    "degenerate_repetition",
+    "generation_anomaly",
+    "anomaly",
+    "attention_diagnostics",
+    "attention_summary",
+    "ttft_seconds",
+    "e2e_latency_seconds",
+    "generated_ids",
+    "alt_mass_bias",
+    "alt_mass_bias_results",
+})
+
+_ALT_STRIP_PREFIXES: tuple[str, ...] = ("judge_", "lexical_")
+
+
+def _strip_answer_dependent_fields(record: Mapping[str, Any]) -> dict[str, Any]:
+    """Copy only shared input/context metadata, stripping answer/judge/lexical fields."""
+    return {
+        k: v
+        for k, v in record.items()
+        if k not in _ALT_STRIP_EXACT_FIELDS and not k.startswith(_ALT_STRIP_PREFIXES)
+    }
+
+
 def expand_records_with_diagnostics(
     records: Sequence[Mapping[str, Any]],
 ) -> list[dict[str, Any]]:
     """Expand records so unmodified Paper ProtoKV (log_mass) and read-only
-    diagnostics (split_log_mass, zero) are clearly separated mode rows."""
+    diagnostics (split_log_mass, zero) are clearly separated mode rows.
+
+    Guarantees:
+      - Idempotent: re-expanding already-expanded or mixed inputs never duplicates rows.
+      - Zero inheritance of answer-dependent / ``judge_*`` / ``lexical_*`` /
+        ``degenerate_repetition`` / ``token_f1`` fields from base ``protokv``.
+      - Recomputes lexical metrics from each diagnostic arm's own prediction.
+      - Preserves explicit valid ``judge_*`` fields if carried by the alt entry itself.
+    """
+    preexisting_keys: set[tuple[str, float, str]] = {
+        (str(r["mode"]), round(float(r.get("delay_seconds", 0.0)), 3), str(r["sample_id"]))
+        for r in records
+    }
+    emitted_keys: set[tuple[str, float, str]] = set()
     expanded: list[dict[str, Any]] = []
+
     for r in records:
         base = dict(r)
+        alt_map = base.get("alt_mass_bias_results") or base.get("alt_mass_bias")
+        base_key = (
+            str(base["mode"]),
+            round(float(base.get("delay_seconds", 0.0)), 3),
+            str(base["sample_id"]),
+        )
         base.setdefault("is_unmodified_paper_baseline", base.get("mode") == "protokv")
         base.setdefault("is_diagnostic_override", False)
-        expanded.append(base)
-        alt_map = base.get("alt_mass_bias_results") or base.get("alt_mass_bias")
-        if base.get("mode") == "protokv" and isinstance(alt_map, dict):
+        if "alt_mass_bias" in base:
+            base["alt_mass_bias"] = {}
+        if "alt_mass_bias_results" in base:
+            base["alt_mass_bias_results"] = {}
+
+        if base_key not in emitted_keys:
+            expanded.append(base)
+            emitted_keys.add(base_key)
+
+        if base.get("mode") == "protokv" and isinstance(alt_map, dict) and alt_map:
             for alt_mode, alt_vals in alt_map.items():
-                alt_row = dict(base)
-                alt_row["mode"] = f"protokv_diag_{alt_mode}"
+                if not isinstance(alt_vals, Mapping):
+                    continue
+                diag_mode = f"protokv_diag_{alt_mode}"
+                diag_key = (
+                    diag_mode,
+                    round(float(base.get("delay_seconds", 0.0)), 3),
+                    str(base["sample_id"]),
+                )
+                if diag_key in emitted_keys or diag_key in preexisting_keys:
+                    continue
+
+                alt_row = _strip_answer_dependent_fields(base)
+                alt_row["mode"] = diag_mode
                 alt_row["is_unmodified_paper_baseline"] = False
                 alt_row["is_diagnostic_override"] = True
                 alt_row["diagnostic_mass_bias_mode"] = alt_mode
@@ -855,22 +941,46 @@ def expand_records_with_diagnostics(
                 alt_row["alt_mass_bias_results"] = {}
                 for k, v in alt_vals.items():
                     alt_row[k] = v
+
+                is_bin = bool(alt_row.get("is_binary", str(alt_row.get("task", "")).endswith("(Y/N)")))
+                if not is_bin and "prediction" in alt_row and "answer" in alt_row:
+                    lex = score_open_ended_lexical(str(alt_row["prediction"]), str(alt_row["answer"]))
+                    tok_f1 = float(lex.get("token_f1", 0.0))
+                    alt_row["lexical_token_f1"] = tok_f1
+                    alt_row["token_f1"] = tok_f1
+                    alt_row["lexical_rouge_l_f1"] = float(lex.get("rouge_l_f1", 0.0))
+                    alt_row["lexical_exact"] = bool(lex.get("exact_match", lex.get("normalized_exact", False)))
+                    alt_row["degenerate_repetition"] = bool(lex.get("degenerate_repetition", False))
+
                 expanded.append(alt_row)
+                emitted_keys.add(diag_key)
     return expanded
 
 
-def compute_unified_correctness(rec: Mapping[str, Any]) -> bool:
+def compute_unified_correctness(
+    rec: Mapping[str, Any],
+    *,
+    allow_unjudged_fallback: bool = False,
+) -> bool:
     """Primary unified correctness for 3-type retrospective union:
     - Binary (Whether Something Happened / Order Judging): exact yes/no match
-    - Open-ended (What event order): Flash-VStream 0-5 judge correctness (if judged)
-      falling back to official lexical match when unjudged.
+    - Open-ended (What event order): Flash-VStream 0-5 judge correctness.
+      In judged mode (default ``allow_unjudged_fallback=False``), unjudged
+      open-ended rows raise ``ValueError`` instead of silently coercing to
+      ``False`` or lexical fallback.
     """
     is_bin = bool(rec.get("is_binary", str(rec.get("task", "")).endswith("(Y/N)")))
     if is_bin:
         return bool(rec.get("strict_correct", rec.get("official_correct", False)))
     if "judge_correct" in rec and rec["judge_correct"] is not None:
         return bool(rec["judge_correct"])
-    return bool(rec.get("official_correct", False))
+    if allow_unjudged_fallback:
+        return bool(rec.get("official_correct", False))
+    raise ValueError(
+        f"Unjudged open-ended record encountered in judged mode: "
+        f"mode={rec.get('mode')!r}, sample_id={rec.get('sample_id')!r}, "
+        f"delay_seconds={rec.get('delay_seconds')!r} (missing judge_correct)."
+    )
 
 
 def summarize_bucket_3tracks(
@@ -878,6 +988,7 @@ def summarize_bucket_3tracks(
     *,
     n_boot: int = 10000,
     seed: int = 0,
+    allow_unjudged_fallback: bool = False,
 ) -> dict[str, Any]:
     """Summarize a bucket of records across all three transparent metric tracks."""
     if not rows:
@@ -887,7 +998,7 @@ def summarize_bucket_3tracks(
     by_vid: dict[str, list[float]] = defaultdict(list)
     uni_flags: list[float] = []
     for r in rows:
-        flag = 1.0 if compute_unified_correctness(r) else 0.0
+        flag = 1.0 if compute_unified_correctness(r, allow_unjudged_fallback=allow_unjudged_fallback) else 0.0
         uni_flags.append(flag)
         by_vid[str(r["video_id"])].append(flag)
     vids = sorted(by_vid)
@@ -909,6 +1020,10 @@ def summarize_bucket_3tracks(
 
     # Track (b): Flash-VStream 0-5 rubric accuracy & mean 0-5 score on open-ended (and all judged)
     oe_judged = [r for r in oe_rows if r.get("judge_correct") is not None]
+    if oe_rows and len(oe_judged) != len(oe_rows) and not allow_unjudged_fallback:
+        raise ValueError(
+            f"Unjudged open-ended rows in bucket: {len(oe_rows) - len(oe_judged)}/{len(oe_rows)} missing judge_correct."
+        )
     oe_judge_acc = (
         float(np.mean([1.0 if bool(r["judge_correct"]) else 0.0 for r in oe_judged]))
         if oe_judged else None
@@ -942,7 +1057,10 @@ def summarize_bucket_3tracks(
         t_rows = [r for r in rows if str(r.get("task")) == task_name]
         if not t_rows:
             continue
-        t_flags = [1.0 if compute_unified_correctness(r) else 0.0 for r in t_rows]
+        t_flags = [
+            1.0 if compute_unified_correctness(r, allow_unjudged_fallback=allow_unjudged_fallback) else 0.0
+            for r in t_rows
+        ]
         t_nlls = [v for r in t_rows if (v := _get_nll(r)) is not None]
         t_scores = [float(r["judge_score"]) for r in t_rows if r.get("judge_score") is not None]
         per_task[task_name] = {
@@ -977,6 +1095,7 @@ def compute_paired_contrast_vs_swa(
     *,
     n_boot: int = 10000,
     seed: int = 0,
+    allow_unjudged_fallback: bool = False,
 ) -> dict[str, Any]:
     """Compute paired video-cluster delta, 95% CI, McNemar p, and cluster sign-flip p."""
     cand_by_id = {str(r["sample_id"]): r for r in cand_rows}
@@ -986,8 +1105,14 @@ def compute_paired_contrast_vs_swa(
         return {"n_paired": 0}
 
     vids = [str(cand_by_id[s]["video_id"]) for s in common]
-    c_flags = [1.0 if compute_unified_correctness(cand_by_id[s]) else 0.0 for s in common]
-    s_flags = [1.0 if compute_unified_correctness(swa_by_id[s]) else 0.0 for s in common]
+    c_flags = [
+        1.0 if compute_unified_correctness(cand_by_id[s], allow_unjudged_fallback=allow_unjudged_fallback) else 0.0
+        for s in common
+    ]
+    s_flags = [
+        1.0 if compute_unified_correctness(swa_by_id[s], allow_unjudged_fallback=allow_unjudged_fallback) else 0.0
+        for s in common
+    ]
     diffs = [c - s for c, s in zip(c_flags, s_flags)]
     diffs_by_vid: dict[str, list[float]] = defaultdict(list)
     for v, df in zip(vids, diffs):
@@ -1022,32 +1147,32 @@ def compute_paired_contrast_vs_swa(
 
 def verify_record_completeness(
     records: Sequence[Mapping[str, Any]],
-    expected_sample_ids: Sequence[str],
-    expected_modes: Sequence[str],
-    expected_delays_by_mode: Mapping[str, Sequence[float]],
+    expected_sample_ids: Sequence[str] = (),
+    expected_modes: Sequence[str] = (),
+    expected_delays_by_mode: Mapping[str, Sequence[float]] | None = None,
+    *,
+    expected_keys: set[tuple[str, float, str]] | None = None,
+    strict: bool = False,
+    context: str = "run_rvs",
 ) -> dict[str, Any]:
-    """Verify 0 missing and 0 duplicate (mode, delay_seconds, sample_id) records."""
-    counts: Counter[tuple[str, float, str]] = Counter()
-    for r in records:
-        key = (str(r["mode"]), round(float(r["delay_seconds"]), 3), str(r["sample_id"]))
-        counts[key] += 1
-
-    duplicates = {f"{m}|{d}|{s}": c for (m, d, s), c in counts.items() if c > 1}
-    missing: list[str] = []
-    for mode in expected_modes:
-        for d in expected_delays_by_mode.get(mode, ()):
-            d_key = round(float(d), 3)
-            for sid in expected_sample_ids:
-                if counts.get((mode, d_key, sid), 0) == 0:
-                    missing.append(f"{mode}|{d_key}|{sid}")
-
+    """Verify 0 missing, 0 extra, and 0 duplicate (mode, delay_seconds, sample_id) records."""
+    if expected_keys is None:
+        delays_map = expected_delays_by_mode or {}
+        expected_keys = {
+            (str(mode), round(float(d), 3), str(sid))
+            for mode in expected_modes
+            for d in delays_map.get(mode, ())
+            for sid in expected_sample_ids
+        }
+    report = verify_plan_completeness(
+        records,
+        expected_keys,
+        strict=strict,
+        context=context,
+    )
     return {
-        "ok": len(duplicates) == 0 and len(missing) == 0,
+        **report,
         "total_records": len(records),
-        "duplicate_count": len(duplicates),
-        "missing_count": len(missing),
-        "duplicates_sample": dict(list(duplicates.items())[:10]),
-        "missing_sample": missing[:10],
     }
 
 
@@ -1297,16 +1422,52 @@ def _run_manifest_modes(
     if max_videos is not None:
         episodes = episodes[: int(max_videos)]
 
+    tok_meta = compute_effective_max_new_tokens(
+        episodes,
+        base_default=model_cfg.max_new_tokens,
+        override=max_new_tokens,
+    )
+    identity_by_mode: dict[str, str] = {}
+    for mode in modes:
+        _, id_sha = compute_run_identity(
+            runner="run_rvs",
+            mode=mode,
+            manifest_path_or_dict=manifest_path,
+            episodes=episodes,
+            only_zero_delay=(mode == "full_t0"),
+            model_config=model_cfg,
+            memory_config=memory_cfg,
+            seed=model_cfg.seed,
+            fps=fps,
+            preprocessing_mode=preprocessing_mode,
+            raw_token_cap=raw_token_cap,
+            resolution={"min_pixels": model_cfg.min_pixels, "max_pixels": model_cfg.max_pixels},
+            budget_tokens=memory_cfg.context_tokens,
+            prompt_style=str(manifest.get("prompt_style", "unknown")),
+            base_max_new_tokens=tok_meta["base_default_max_new_tokens"],
+            effective_max_new_tokens=tok_meta["effective_max_new_tokens_values"],
+            alt_mass_bias_modes=alt_mass_bias if mode == "protokv" else (),
+            extra_code_paths=[Path(__file__)],
+        )
+        identity_by_mode[mode] = id_sha
+
     all_records: list[dict[str, Any]] = []
     t0_all = time.perf_counter()
 
     for mode in modes:
+        mode_sha = identity_by_mode[mode]
         for ep in episodes:
             vid = str(ep["video_id"])
             safe_vid = re.sub(r"[^A-Za-z0-9_.-]+", "_", vid)
             ckpt = rec_dir / f"{mode}__{safe_vid}.json"
-            if ckpt.exists():
-                payload = json.loads(ckpt.read_text(encoding="utf-8"))
+            existing = validate_checkpoint_for_resume(
+                ckpt,
+                mode_sha,
+                expected_video_id=vid,
+                expected_mode=mode,
+            )
+            if existing is not None:
+                payload = existing
                 print(f"RESUME {manifest['dataset']} {mode} {vid} ({len(payload['records'])} recs)", flush=True)
             else:
                 print(f"RUN {manifest['dataset']} {mode} {vid} ({len(ep['questions'])} Qs, preproc={preprocessing_mode})", flush=True)
@@ -1331,8 +1492,21 @@ def _run_manifest_modes(
                     rec.setdefault("ultra_strict_keep", bool(qmeta.get("ultra_strict_keep", False)))
                     rec.setdefault("prompt_style", qmeta.get("prompt_style", manifest.get("prompt_style", "unknown")))
                     rec.setdefault("preprocessing_mode", preprocessing_mode)
-                atomic_json(ckpt, payload)
+                write_checkpoint_atomic(ckpt, payload, identity_sha256=mode_sha)
             all_records.extend(payload["records"])
+
+    expected_keys = build_expected_plan(
+        manifest["episodes"],
+        modes=modes,
+        zero_delay_only_modes=("full_t0",),
+        max_videos=max_videos,
+    )
+    completeness = verify_plan_completeness(
+        all_records,
+        expected_keys,
+        strict=True,
+        context=f"run_rvs:{manifest['dataset']}",
+    )
 
     atomic_jsonl(output_dir / "records.jsonl", all_records)
     prov = {
@@ -1342,17 +1516,22 @@ def _run_manifest_modes(
         "manifest_sha256": sha256(manifest_path),
         "config_path": str(config_path),
         "modes": list(modes),
+        "max_videos": int(max_videos) if max_videos is not None else None,
+        "active_video_ids": [str(ep["video_id"]) for ep in episodes],
         "fps": float(fps),
         "preprocessing_mode": preprocessing_mode,
         "raw_token_cap": int(raw_token_cap),
         "alt_mass_bias": list(alt_mass_bias),
+        "identity_sha256_by_mode": identity_by_mode,
+        **tok_meta,
+        "completeness": completeness,
         "model": asdict(model_cfg),
         "memory": asdict(memory_cfg),
         "total_records": len(all_records),
         "wall_seconds": time.perf_counter() - t0_all,
         "environment": environment(),
     }
-    atomic_json(output_dir / "run_provenance.json", prov)
+    append_launch_provenance(output_dir / "run_provenance.json", prov)
     return prov
 
 
@@ -1512,19 +1691,50 @@ def cmd_analyze(args: argparse.Namespace) -> None:
             for line in rec_path.read_text(encoding="utf-8").splitlines()
             if line.strip()
         ]
-        if not any(r.get("is_diagnostic_override") for r in recs):
-            recs = expand_records_with_diagnostics(recs)
+        recs = expand_records_with_diagnostics(recs)
 
+        allow_unjudged = bool(getattr(args, "allow_unjudged_fallback", False))
         completeness = None
         if man_path is not None and man_path.exists():
             man = json.loads(man_path.read_text(encoding="utf-8"))
-            sids = [q["sample_id"] for ep in man["episodes"] for q in ep["questions"]]
-            modes_present = sorted({str(r["mode"]) for r in recs})
-            delays_by_mode = {
-                m: sorted({float(r["delay_seconds"]) for r in recs if str(r["mode"]) == m})
-                for m in modes_present
-            }
-            completeness = verify_record_completeness(recs, sids, modes_present, delays_by_mode)
+            max_vids = getattr(args, "max_videos", None)
+            prov_candidate = rec_path.parent / "run_provenance.json"
+            prov_modes: list[str] | None = None
+            prov_alts: list[str] = []
+            if prov_candidate.exists():
+                prov_data = json.loads(prov_candidate.read_text(encoding="utf-8"))
+                if max_vids is None and prov_data.get("max_videos") is not None:
+                    max_vids = int(prov_data["max_videos"])
+                if isinstance(prov_data.get("modes"), list):
+                    prov_modes = [str(m) for m in prov_data["modes"]]
+                if isinstance(prov_data.get("alt_mass_bias"), list):
+                    prov_alts = [str(a) for a in prov_data["alt_mass_bias"]]
+
+            expected_modes_cli = getattr(args, "expected_modes", None)
+            if expected_modes_cli:
+                base_modes = [str(m) for m in expected_modes_cli]
+            elif prov_modes is not None:
+                base_modes = prov_modes
+            else:
+                base_modes = sorted({str(r["mode"]) for r in recs if not str(r["mode"]).startswith("protokv_diag_")})
+
+            diag_modes = [f"protokv_diag_{a}" for a in prov_alts] if prov_alts else sorted(
+                {str(r["mode"]) for r in recs if str(r["mode"]).startswith("protokv_diag_")}
+            )
+            diag_map = {"protokv": diag_modes} if ("protokv" in base_modes and diag_modes) else {}
+            expected_keys = build_expected_plan(
+                man["episodes"],
+                modes=base_modes,
+                zero_delay_only_modes=("full_t0",),
+                diagnostic_modes_by_base=diag_map,
+                max_videos=max_vids,
+            )
+            completeness = verify_record_completeness(
+                recs,
+                expected_keys=expected_keys,
+                strict=True,
+                context=f"run_rvs:analyze:{ds_name}",
+            )
 
         ds_out: dict[str, Any] = {
             "records_path": str(rec_path),
@@ -1549,7 +1759,10 @@ def cmd_analyze(args: argparse.Namespace) -> None:
                 ds_out["subsets"][sub_name][mode] = {}
                 for d_str in sorted(by_mode_delay[mode], key=float):
                     ds_out["subsets"][sub_name][mode][d_str] = summarize_bucket_3tracks(
-                        by_mode_delay[mode][d_str], n_boot=args.n_boot, seed=args.seed,
+                        by_mode_delay[mode][d_str],
+                        n_boot=args.n_boot,
+                        seed=args.seed,
+                        allow_unjudged_fallback=allow_unjudged,
                     )
 
             # Paired contrasts vs SWA ("near")
@@ -1565,6 +1778,7 @@ def cmd_analyze(args: argparse.Namespace) -> None:
                                 by_mode_delay["near"][d_str],
                                 n_boot=args.n_boot,
                                 seed=args.seed,
+                                allow_unjudged_fallback=allow_unjudged,
                             )
 
             # Populate styled summary table rows for union_3type endpoints & key delays
@@ -1694,6 +1908,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_a.add_argument("--calibration-audit-json", type=str, default=None)
     p_a.add_argument("--n-boot", type=int, default=10000)
     p_a.add_argument("--seed", type=int, default=0)
+    p_a.add_argument("--max-videos", type=int, default=None)
+    p_a.add_argument("--expected-modes", nargs="+", default=None)
+    p_a.add_argument("--allow-unjudged-fallback", action="store_true")
     p_a.set_defaults(func=cmd_analyze)
 
     return p

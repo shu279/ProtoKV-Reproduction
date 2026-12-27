@@ -23,6 +23,13 @@ REPO_SRC = REPO_ROOT / "src"
 if str(REPO_SRC) not in sys.path:
     sys.path.insert(0, str(REPO_SRC))
 
+from attention_prototype.checkpoint_guardrails import (
+    append_launch_provenance,
+    compute_effective_max_new_tokens,
+    compute_run_identity,
+    validate_checkpoint_for_resume,
+    write_checkpoint_atomic,
+)
 from attention_prototype.delayed_query_eval import (
     _exact_mcnemar_p,
     map_checkpoints_to_units,
@@ -772,29 +779,50 @@ def compute_arm_identity(
     raw_token_cap_mode: str,
     alt_mass_bias_modes: Sequence[str],
     max_new_tokens_override: int | None = None,
+    episodes: Sequence[Mapping[str, Any]] | None = None,
+    prompt_style: str | None = None,
 ) -> tuple[dict[str, Any], str]:
-    src_dir = REPO_SRC / "attention_prototype"
-    source_hashes = {
-        name: sha256(src_dir / name)
-        for name in ("protokv.py", "protokv_backend.py", "protokv_diagnostics.py", "video_backend.py", "delayed_query_eval.py")
-        if (src_dir / name).exists()
-    }
-    identity = {
-        "experiment": "sensitivity_hparam_sensitivity",
-        "manifest_sha256": manifest_sha,
-        "benchmark": benchmark,
-        "arm_id": arm.arm_id,
-        "anchor_policy": arm.anchor_policy,
-        "fps": float(fps),
-        "raw_token_cap_mode": raw_token_cap_mode,
-        "model": asdict(model_cfg),
-        "memory": asdict(mem_cfg),
-        "alt_mass_bias_modes": list(alt_mass_bias_modes),
-        "max_new_tokens_override": max_new_tokens_override,
-        "source_sha256": source_hashes,
-    }
-    digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode("utf-8")).hexdigest()
-    return identity, digest
+    tok_meta = (
+        compute_effective_max_new_tokens(
+            episodes,
+            base_default=model_cfg.max_new_tokens,
+            override=max_new_tokens_override,
+        )
+        if episodes is not None
+        else {
+            "base_default_max_new_tokens": int(model_cfg.max_new_tokens),
+            "effective_max_new_tokens_values": [
+                int(max_new_tokens_override) if max_new_tokens_override is not None else int(model_cfg.max_new_tokens)
+            ],
+        }
+    )
+    bspec = BENCHMARK_SPECS.get(benchmark)
+    return compute_run_identity(
+        runner="run_sensitivity",
+        stage=benchmark,
+        arm=arm.arm_id,
+        mode=arm.arm_id,
+        manifest_sha256=manifest_sha,
+        episodes=episodes,
+        delays=bspec.delays_seconds if (episodes is None and bspec is not None) else None,
+        model_config=model_cfg,
+        memory_config=mem_cfg,
+        seed=model_cfg.seed,
+        fps=float(fps),
+        preprocessing_mode=raw_token_cap_mode,
+        raw_token_cap=INFINIPOT_V_RAW_TOKEN_CAP if raw_token_cap_mode == "paper_49920" else None,
+        resolution={"min_pixels": model_cfg.min_pixels, "max_pixels": model_cfg.max_pixels},
+        budget_tokens=mem_cfg.context_tokens,
+        prompt_style=prompt_style or "unknown",
+        base_max_new_tokens=tok_meta["base_default_max_new_tokens"],
+        effective_max_new_tokens=tok_meta["effective_max_new_tokens_values"],
+        alt_mass_bias_modes=list(alt_mass_bias_modes) if arm.kind == "protokv" else [],
+        extra_code_paths=[Path(__file__)],
+        extra={
+            "anchor_policy": arm.anchor_policy,
+            "max_new_tokens_override": max_new_tokens_override,
+        },
+    )
 
 
 @torch.inference_mode()
@@ -1061,6 +1089,11 @@ def run_benchmark_jobs(
             bspec = BENCHMARK_SPECS[bench]
             manifest_sha = hashlib.sha256(json.dumps(manifest, sort_keys=True).encode("utf-8")).hexdigest()
 
+            episodes = list(manifest["episodes"])
+            if video_ids:
+                wanted = set(video_ids)
+                episodes = [ep for ep in episodes if ep["video_id"] in wanted]
+
             resolved: dict[str, tuple[ExperimentConfig, ProtoKVConfig, HparamArmSpec, str]] = {}
             for arm_id in arm_ids:
                 m_cfg, mem_cfg, arm = build_arm_config(bench, arm_id, device=device)
@@ -1074,14 +1107,24 @@ def run_benchmark_jobs(
                     raw_token_cap_mode=raw_token_cap_mode,
                     alt_mass_bias_modes=alt_mass_bias_modes,
                     max_new_tokens_override=max_new_tokens_override,
+                    episodes=episodes,
+                    prompt_style=str(manifest.get("prompt_style", "unknown")),
                 )
                 resolved[arm_id] = (m_cfg, mem_cfg, arm, digest)
                 atomic_json(output_dir / "configs" / f"{bench}__{arm_id}.json", ident)
 
-            episodes = list(manifest["episodes"])
-            if video_ids:
-                wanted = set(video_ids)
-                episodes = [ep for ep in episodes if ep["video_id"] in wanted]
+            append_launch_provenance(
+                output_dir / "launch_provenance.json",
+                {
+                    "benchmark": bench,
+                    "arm_ids": list(arm_ids),
+                    "active_video_ids": [str(ep["video_id"]) for ep in episodes],
+                    "raw_token_cap_mode": raw_token_cap_mode,
+                    "alt_mass_bias_modes": list(alt_mass_bias_modes),
+                    "max_new_tokens_override": max_new_tokens_override,
+                    "identity_sha256_by_arm": {a: resolved[a][3] for a in arm_ids},
+                },
+            )
 
             for ep in episodes:
                 vid = str(ep["video_id"])
@@ -1089,14 +1132,15 @@ def run_benchmark_jobs(
                 pending_arms = []
                 for arm_id in arm_ids:
                     ckpt = output_dir / "checkpoints" / bench / arm_id / f"{safe_vid}.json"
-                    if ckpt.exists():
-                        try:
-                            existing = json.loads(ckpt.read_text(encoding="utf-8"))
-                            if existing.get("identity_sha256") == resolved[arm_id][3]:
-                                print(f"[RESUME] skip {bench} {vid} {arm_id}", flush=True)
-                                continue
-                        except Exception:
-                            pass
+                    existing = validate_checkpoint_for_resume(
+                        ckpt,
+                        resolved[arm_id][3],
+                        expected_video_id=vid,
+                        expected_mode=arm_id,
+                    )
+                    if existing is not None:
+                        print(f"[RESUME] skip {bench} {vid} {arm_id}", flush=True)
+                        continue
                     pending_arms.append(arm_id)
 
                 if not pending_arms:
@@ -1144,10 +1188,9 @@ def run_benchmark_jobs(
                             capture_attention=capture_attention,
                             max_new_tokens_override=max_new_tokens_override,
                         )
-                        res["identity_sha256"] = digest
                         res["benchmark"] = bench
                         ckpt = output_dir / "checkpoints" / bench / arm_id / f"{safe_vid}.json"
-                        atomic_json(ckpt, res)
+                        write_checkpoint_atomic(ckpt, res, identity_sha256=digest)
                         print(f"[SAVED] {ckpt}", flush=True)
 
                     if verify_baseline_parity and "default" in resolved:
