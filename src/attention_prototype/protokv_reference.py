@@ -889,7 +889,29 @@ class ProtoKVReference:
             self._maintenance(0, self.num_near)
 
     def _compute_slot_bias(self, mass: int) -> float:
-        """Compute per-pseudo-token additive logit bias for a prototype with integer mass."""
+        """Compute per-pseudo-token additive logit bias for a prototype with integer mass.
+
+        Mathematical semantics when all ``S = pseudo_tokens`` pseudo-tokens of a
+        prototype have identical logits ``z_k``:
+        - ``"log_m_over_s"`` (``log(m / S)``): total unnormalized softmax weight
+          ``sum_{s=1}^S exp(z_k + log(m / S)) = m * exp(z_k)``, matching ``m``
+          physical copies of the center.
+        - ``"log_m"`` (``log(m)``, literal Eq. 2/4): total unnormalized softmax
+          weight ``sum_{s=1}^S exp(z_k + log(m)) = S * m * exp(z_k)``, which is
+          ``S``x the *unnormalized* total softmax weight (e.g. ``8``x at
+          ``K_s = S = 8``) relative to replicating the center ``m`` times.
+          Normalized attention probabilities are NOT ``S``x because of the
+          nonlinear softmax denominator coupling with near, prefix/prompt, and
+          other prototypes, and generation-collapse causality cannot be claimed
+          directly as ``S``x from this unnormalized factor alone.
+        - ``"zero"`` (``0.0``): total unnormalized weight ``S * exp(z_k)``.
+
+        In streaming backends, changing this bias only at query readout
+        (read-out-only overrides such as ``alt_mass_bias`` /
+        ``protokv_diag_split_log_mass`` on KV already ingested under ``log(m)``)
+        is distinct from changing it during frame ingestion, which alters
+        prototype updates and KV representations throughout video streaming.
+        """
         if mass <= 0:
             return float("-inf")
         mode = self.config.mass_bias_mode

@@ -1139,17 +1139,32 @@ def cmd_analyze(args: argparse.Namespace) -> None:
             payload = json.loads(rf.read_text(encoding="utf-8"))
             by_var_all[payload["variant"]] = list(payload["records"])
 
+        meta_path = ds_dir / "run_meta.json"
+        if meta_path.is_file():
+            meta_data = json.loads(meta_path.read_text(encoding="utf-8"))
+            planned_variants = meta_data.get("variants")
+            if isinstance(planned_variants, list) and planned_variants:
+                missing_vars = sorted(set(str(v) for v in planned_variants) - set(by_var_all.keys()))
+                if missing_vars:
+                    raise ValueError(
+                        f"[{ds_label}] Missing planned variants from run_meta.json: {missing_vars}"
+                    )
+
         swa_all = by_var_all.get("swa_sink0")
         base_all = by_var_all.get("ingest_protokv_log__query_log_mass")
 
         # Strict completeness check on full-coverage arms at every delay point.
         if swa_all is not None:
             expected_pairs = {(str(r["sample_id"]), float(r["delay_seconds"])) for r in swa_all}
+            if len(swa_all) != len(expected_pairs):
+                raise ValueError(f"[{ds_label}] Duplicate records detected in swa_sink0")
             for v, recs in by_var_all.items():
                 if v == "reseed_on_merge_true" and len(recs) < len(swa_all):
                     # Partial raw-L2 sanity check allowed ONLY if explicitly documented as sanity subset.
                     continue
                 got_pairs = {(str(r["sample_id"]), float(r["delay_seconds"])) for r in recs}
+                if len(recs) != len(got_pairs):
+                    raise ValueError(f"[{ds_label}] Duplicate records detected in variant={v}")
                 missing = expected_pairs - got_pairs
                 extra = got_pairs - expected_pairs
                 if missing or extra:

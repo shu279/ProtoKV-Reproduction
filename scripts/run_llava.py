@@ -1355,16 +1355,33 @@ def aggregate_study(
 
         if expected_arms is not None and bench in expected_arms:
             target_arms = list(expected_arms[bench])
-            missing_arm_dirs = sorted(set(target_arms) - set(present_arm_dirs))
-            extra_arm_dirs = sorted(set(present_arm_dirs) - set(target_arms))
-            if strict and missing_arm_dirs:
-                raise ValueError(f"[{bench}] Missing expected arm directories: {missing_arm_dirs}")
-            if strict and extra_arm_dirs:
-                raise ValueError(f"[{bench}] Unexpected/stale arm directories: {extra_arm_dirs}")
         else:
-            target_arms = present_arm_dirs
-            if strict and not target_arms:
-                raise ValueError(f"[{bench}] No arm directories found in {bench_dir}")
+            # Resolve planned arms from launch_provenance.json or explicit benchmark default_arms;
+            # NEVER infer expected arms from observed present_arm_dirs.
+            prov_arms: list[str] | None = None
+            prov_path = output_dir / "launch_provenance.json"
+            if prov_path.is_file():
+                prov_data = json.loads(prov_path.read_text(encoding="utf-8"))
+                history = prov_data.get("launch_history") if isinstance(prov_data, dict) else None
+                entries = history if isinstance(history, list) else ([prov_data] if isinstance(prov_data, dict) else [])
+                for entry in reversed(entries):
+                    if isinstance(entry, dict) and entry.get("benchmark") == bench and isinstance(entry.get("arms"), list):
+                        prov_arms = [str(a) for a in entry["arms"]]
+                        break
+            if prov_arms is not None:
+                target_arms = prov_arms
+            else:
+                default_arms = list(BENCHMARK_SPECS[bench]["default_arms"])
+                if "full_t0" in present_arm_dirs and "full_t0" not in default_arms:
+                    default_arms.append("full_t0")
+                target_arms = default_arms
+
+        missing_arm_dirs = sorted(set(target_arms) - set(present_arm_dirs))
+        extra_arm_dirs = sorted(set(present_arm_dirs) - set(target_arms))
+        if strict and missing_arm_dirs:
+            raise ValueError(f"[{bench}] Missing expected arm directories: {missing_arm_dirs}")
+        if strict and extra_arm_dirs:
+            raise ValueError(f"[{bench}] Unexpected/stale arm directories: {extra_arm_dirs}")
 
         episodes = list(mdata.get("episodes", [])) if mdata is not None else []
         if max_videos is not None:
@@ -1412,12 +1429,11 @@ def aggregate_study(
             }
             diag_map: dict[str, list[str]] = {}
             for arm in target_arms:
-                alt_keys_present: set[str] = set()
-                for p in payloads_by_arm.get(arm, []):
-                    for rec in p.get("records", []):
-                        alt_keys_present.update((rec.get("alt_mass_bias_results") or {}).keys())
-                if alt_keys_present:
-                    diag_map[arm] = [f"{arm}_{ak}" for ak in sorted(alt_keys_present)]
+                # Derive expected read-only diagnostic arms strictly from ARM_SPECS plan,
+                # NEVER inferring from observed records in loaded payloads.
+                planned_alts = tuple(ARM_SPECS.get(arm, {}).get("alt_mass_bias_modes", ()))
+                if planned_alts:
+                    diag_map[arm] = [f"{arm}_{ak}" for ak in planned_alts]
             expected_keys = build_expected_plan(
                 episodes,
                 modes=target_arms,
