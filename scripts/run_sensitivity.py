@@ -27,6 +27,7 @@ from attention_prototype.checkpoint_guardrails import (
     append_launch_provenance,
     compute_effective_max_new_tokens,
     compute_run_identity,
+    inspect_record_duplicates,
     validate_checkpoint_for_resume,
     write_checkpoint_atomic,
 )
@@ -1233,6 +1234,13 @@ def _delay_key(d: float) -> str:
 
 def _flatten_records_with_alt(records: Sequence[Mapping[str, Any]]) -> dict[str, list[dict[str, Any]]]:
     """Split each checkpoint record into (log_mass, split_log_mass, zero) streams."""
+    raw_dup_info = inspect_record_duplicates(records, mode_field="arm_id")
+    if raw_dup_info["duplicate_count"] > 0:
+        raise ValueError(
+            f"[run_sensitivity] Duplicate record(s) detected before flattening "
+            f"(duplicates={raw_dup_info['duplicate_count']}, conflicts={raw_dup_info['conflicting_duplicate_count']}): "
+            f"{list(raw_dup_info['duplicates'].items())[:5]}"
+        )
     by_bias: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for rec in records:
         base_bias = "none" if rec.get("arm_id") == "swa_24k" else "log_mass"
@@ -1410,7 +1418,7 @@ def summarize_bucket(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
 
 
 def load_checkpoints_from_dirs(run_dirs: Sequence[Path]) -> dict[tuple[str, str, str], dict[str, Any]]:
-    """Load and deduplicate per-video per-arm checkpoints across 1 or more shard directories."""
+    """Load per-video per-arm checkpoints across 1 or more shard directories, rejecting conflicting duplicates."""
     loaded: dict[tuple[str, str, str], dict[str, Any]] = {}
     for rdir in run_dirs:
         ckpt_root = Path(rdir) / "checkpoints"
@@ -1421,7 +1429,16 @@ def load_checkpoints_from_dirs(run_dirs: Sequence[Path]) -> dict[tuple[str, str,
             bench = str(payload.get("benchmark") or p.parents[1].name)
             arm_id = str(payload.get("arm_id") or p.parent.name)
             vid = str(payload["video_id"])
-            loaded[(bench, arm_id, vid)] = payload
+            key = (bench, arm_id, vid)
+            if key in loaded:
+                prev_recs = loaded[key].get("records", [])
+                new_recs = payload.get("records", [])
+                if prev_recs != new_recs:
+                    raise ValueError(
+                        f"[run_sensitivity] Conflicting duplicate checkpoint for {key} at {p}"
+                    )
+                continue
+            loaded[key] = payload
     return loaded
 
 
@@ -1517,6 +1534,7 @@ def aggregate_study(
     n_boot: int = 10000,
     seed: int = 0,
     judge_cache_path: Path | None = None,
+    expected_arms: Mapping[str, Sequence[str]] | None = None,
 ) -> dict[str, Any]:
     """Consolidate checkpoints, validate 0 missing/duplicate sample_ids, and run paired stats."""
     output_dir = Path(output_dir)
@@ -1527,6 +1545,21 @@ def aggregate_study(
     judge_cache: dict[str, dict[str, Any]] = {}
     if judge_cache_path is not None and Path(judge_cache_path).exists():
         judge_cache = json.loads(Path(judge_cache_path).read_text(encoding="utf-8"))
+
+    # Collect planned arms from launch_provenance.json (never silently drop a planned arm).
+    planned_arms_by_bench: dict[str, set[str]] = defaultdict(set)
+    for rdir in run_dirs:
+        prov_path = Path(rdir) / "launch_provenance.json"
+        if prov_path.is_file():
+            prov_data = json.loads(prov_path.read_text(encoding="utf-8"))
+            history = prov_data.get("launch_history") if isinstance(prov_data, dict) else None
+            entries = history if isinstance(history, list) else ([prov_data] if isinstance(prov_data, dict) else [])
+            for entry in entries:
+                if isinstance(entry, dict) and entry.get("benchmark") and isinstance(entry.get("arm_ids"), list):
+                    planned_arms_by_bench[str(entry["benchmark"])].update(str(a) for a in entry["arm_ids"])
+    if expected_arms is not None:
+        for b, alist in expected_arms.items():
+            planned_arms_by_bench[str(b)] = {str(a) for a in alist}
 
     all_records: list[dict[str, Any]] = []
     by_bench_arm: dict[str, dict[str, list[dict[str, Any]]]] = defaultdict(lambda: defaultdict(list))
@@ -1587,6 +1620,12 @@ def aggregate_study(
 
     benchmarks_summary: dict[str, Any] = {}
     for bench, arms_map in sorted(by_bench_arm.items()):
+        if bench in planned_arms_by_bench:
+            missing_arms = sorted(planned_arms_by_bench[bench] - set(arms_map.keys()))
+            if missing_arms:
+                raise ValueError(
+                    f"[{bench}] Missing planned arm(s) from execution plan / launch_provenance.json: {missing_arms}"
+                )
         # Enforce identical sample_ids across all arms on this benchmark
         ref_arm = "default" if "default" in arms_map else sorted(arms_map.keys())[0]
         ref_keys = {(str(r["sample_id"]), round(float(r["delay_seconds"]), 3)) for r in arms_map[ref_arm]}

@@ -46,6 +46,7 @@ from attention_prototype.checkpoint_guardrails import (
     build_expected_plan,
     compute_effective_max_new_tokens,
     compute_run_identity,
+    inspect_record_duplicates,
     validate_checkpoint_for_resume,
     verify_plan_completeness,
     write_checkpoint_atomic,
@@ -1017,6 +1018,12 @@ def _checkpoint_path(out_dir: Path, backbone_key: str, mode: str, video_id: str)
 
 def _expand_alt_mass_bias_records(records: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     """Expand read-only alt_mass_bias_results into clearly labeled diagnostic rows."""
+    raw_dup_info = inspect_record_duplicates(records)
+    if raw_dup_info["conflicting_duplicate_count"] > 0:
+        raise ValueError(
+            f"Conflicting duplicate raw record(s) detected before expansion: "
+            f"{list(raw_dup_info['conflicts'].items())[:5]}"
+        )
     expanded: list[dict[str, Any]] = []
     for rec in records:
         expanded.append(dict(rec))
@@ -1342,7 +1349,13 @@ def run_backbone_evaluation(
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
 
-    return consolidate_backbone_records(output_dir, backbone_key, manifest, modes)
+    return consolidate_backbone_records(
+        output_dir,
+        backbone_key,
+        manifest,
+        modes,
+        alt_mass_bias_modes=alt_mass_bias_modes,
+    )
 
 
 def consolidate_backbone_records(
@@ -1350,8 +1363,20 @@ def consolidate_backbone_records(
     backbone_key: str,
     manifest: Mapping[str, Any],
     modes: Sequence[str],
+    *,
+    alt_mass_bias_modes: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Consolidate all per-video checkpoints into records.jsonl and assert 0 missing/duplicate sample_id."""
+    if alt_mass_bias_modes is None:
+        prov_path = output_dir / backbone_key / "run_provenance.json"
+        if prov_path.is_file():
+            prov_data = json.loads(prov_path.read_text(encoding="utf-8"))
+            raw_alts = prov_data.get("alt_mass_bias_modes")
+            planned_alts: tuple[str, ...] = tuple(str(a) for a in raw_alts) if isinstance(raw_alts, list) else ()
+        else:
+            planned_alts = tuple(DEFAULT_ALT_MASS_BIAS_MODES)
+    else:
+        planned_alts = tuple(str(a) for a in alt_mass_bias_modes)
     expected_sids = sorted(
         str(q["sample_id"]) for ep in manifest["episodes"] for q in ep["questions"]
     )
@@ -1400,9 +1425,8 @@ def consolidate_backbone_records(
             "sec_per_unit": round(tot_ingest / max(1, tot_units), 4),
         }
         expanded_mode_rows = _expand_alt_mass_bias_records(mode_rows)
-        alt_names = sorted({str(r["mode"]) for r in expanded_mode_rows if str(r["mode"]) != mode})
-        if alt_names:
-            diag_modes_by_base[mode] = alt_names
+        if mode.startswith("protokv_") and planned_alts:
+            diag_modes_by_base[mode] = [f"{mode}__alt_{b}" for b in planned_alts if b != "log_mass"]
         all_rows.extend(expanded_mode_rows)
 
     expected_keys = build_expected_plan(

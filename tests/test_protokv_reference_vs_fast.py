@@ -3,10 +3,13 @@
 Structured in three parts:
   Part A: Hand-calculated self-verification of ``ProtoKVReference`` (without
           touching ``ProtoKVMemory``) plus strict standalone-independence checks.
-  Part B: Deep mass-bias mathematical & empirical audit (exact integer-m token
-          duplication vs Sx over-weighting, Jensen's inequality with residuals,
-          double-addition / ingest-vs-query backend audit, and ingest-vs-query
-          diagnostic summary schema verification).
+  Part B: Deep mass-bias mathematical & code-path audit (exact integer-m center
+          duplication vs Sx unnormalized total softmax weight under identical
+          pseudo-token logits — explicitly distinguishing nonlinear normalized
+          attention probabilities and read-out-only vs ingestion-time changes —
+          Jensen's inequality with residuals, double-addition / ingest-vs-query
+          backend audit, and read-out-only vs ingestion-time diagnostic summary
+          schema verification).
   Part C: Multi-seed (seed=0, 1, 2) step-by-step comparison of ``ProtoKVReference``
           against production ``ProtoKVMemory`` in FP32 and BF16, covering both
           fixed-codebook and end-to-end warm-up regimes, token and step-fast paths,
@@ -523,8 +526,14 @@ def test_query_time_state_invariance():
 @pytest.mark.parametrize("S", [4, 8])
 def test_mass_bias_hand_worked_integer_duplication_equivalence_and_s_overweighting(S: int):
     """Hand-worked proof with distinct logits across near tokens and multiple prototypes:
-    - log(m/S) matches EXACT integer-m physical token duplication (atol=1e-6)
-    - log(m) applies exact Sx over-weighting (+log(S) nats per pseudo-token, e.g. 8x / +2.0794 nats at S=8)
+    - log(m/S) matches EXACT integer-m physical center duplication (atol=1e-6)
+    - With identical pseudo-token logits (residual_mode='zero'), log(m) yields exact Sx
+      the UNNORMALIZED total softmax weight (sum_{s=1}^S exp(z + log m) = S*m*exp(z) vs
+      m*exp(z), i.e. +log(S) nats per pseudo-token and Sx far-to-near odds ratio; e.g.
+      8x / +2.0794 nats at K_s = S = 8).
+    - Normalized attention probabilities are strictly NOT Sx (nonlinear softmax denominator
+      coupling with near/prefix/other prototypes), so generation-collapse causality cannot
+      be claimed directly as 'Sx' from this unnormalized factor alone.
     - zero applies S*exp(z_k) regardless of m_k.
     """
     d = 4
@@ -595,19 +604,25 @@ def test_mass_bias_hand_worked_integer_duplication_equivalence_and_s_overweighti
     torch.testing.assert_close(results["log_m_over_s"][0], expected_out_dup, atol=1e-6, rtol=1e-6)
     assert math.isclose(results["log_m_over_s"][1], expected_far_dup, rel_tol=1e-6)
 
-    # 2. log(m) applies exact Sx over-weighting: Z_p_lit = S * m * exp(z_p) -> +log(S) nats!
+    # 2. log(m) yields exact Sx the UNNORMALIZED total softmax weight:
+    #    sum_{s=1}^S exp(z_p + log m) = S * m * exp(z_p) vs m * exp(z_p) (+log(S) nats).
     w_p0_lit = S * m0 * math.exp(z_p0)
     w_p1_lit = S * m1 * math.exp(z_p1)
+    assert math.isclose(w_p0_lit / w_p0_dup, float(S), rel_tol=1e-12)
+    assert math.isclose(w_p1_lit / w_p1_dup, float(S), rel_tol=1e-12)
     Z_lit = w_n0 + w_n1 + w_p0_lit + w_p1_lit
     expected_out_lit = torch.tensor([w_n0 / Z_lit, w_n1 / Z_lit, w_p0_lit / Z_lit, w_p1_lit / Z_lit])
     expected_far_lit = (w_p0_lit + w_p1_lit) / Z_lit
     torch.testing.assert_close(results["log_m"][0], expected_out_lit, atol=1e-6, rtol=1e-6)
     assert math.isclose(results["log_m"][1], expected_far_lit, rel_tol=1e-6)
-    # Verify exact Sx ratio of far/near odds: (far/near)_lit == S * (far/near)_dup
+    # Verify exact Sx ratio of far/near odds (equivalently unnormalized far weight ratio):
     odds_dup = results["log_m_over_s"][1] / results["log_m_over_s"][2]
     odds_lit = results["log_m"][1] / results["log_m"][2]
     assert math.isclose(odds_lit / odds_dup, float(S), rel_tol=1e-6)
-    # Extra logit bias in nats is exactly +log(S) (+2.0794415 nats for S=8)
+    # Normalized attention probability ratio is strictly < S due to nonlinear softmax denominator coupling!
+    normalized_far_prob_ratio = results["log_m"][1] / results["log_m_over_s"][1]
+    assert 1.0 < normalized_far_prob_ratio < float(S)
+    # Extra logit bias in nats is exactly +log(S) (+2.0794415 nats for K_s = S = 8)
     assert math.isclose(math.log(odds_lit / odds_dup), math.log(S), rel_tol=1e-6)
     if S == 8:
         assert math.isclose(math.log(odds_lit / odds_dup), 2.0794415416798357, rel_tol=1e-6)
@@ -728,7 +743,8 @@ def test_no_double_addition_and_ingest_vs_query_backend_audit():
 
 
 def test_readonly_mass_bias_summary_separates_ingest_and_query_overrides():
-    """Verify aggregator separates ingest-time vs query-only mass-bias overrides cleanly."""
+    """Verify aggregator separates read-out-only overrides (on log(m)-ingested KV)
+    from full ingestion+readout changes cleanly."""
     synth = [
         {
             "benchmark": "rvs_ego_36q", "delay_minutes": 30.0, "arm": "swa",

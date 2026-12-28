@@ -275,6 +275,28 @@ def prepare_episode_frames(
     raise ValueError(f"Unsupported episode source type: {src_type}")
 
 
+def seconds_to_microseconds(t_sec: float) -> int:
+    """Convert a finite timestamp or duration in seconds to integer microseconds.
+
+    Canonical conversion and rounding rule:
+      1. Reject booleans and non-finite values (NaN, +/-inf).
+      2. Scale ``float(t_sec)`` by ``1_000_000`` and round to nearest integer
+         via Python's built-in ``round(...)`` (round-half-to-even), returning
+         an exact ``int`` microsecond count.
+      3. Causal checkpoint eligibility is evaluated strictly in integer
+         microseconds: ``unit_end_us <= query_us``, where
+         ``unit_end_us = seconds_to_microseconds(end_t)`` and
+         ``query_us = seconds_to_microseconds(t0) + seconds_to_microseconds(d)``,
+         with zero floating-point slack (no ``+ 1e-6`` tolerance).
+    """
+    if isinstance(t_sec, bool):
+        raise ValueError(f"Timestamp/duration must be a real number in seconds, got bool: {t_sec!r}")
+    val = float(t_sec)
+    if not math.isfinite(val):
+        raise ValueError(f"Timestamp/duration must be finite seconds, got {t_sec!r}")
+    return int(round(val * 1_000_000))
+
+
 def map_checkpoints_to_units(
     prepared: PreparedVideo,
     questions: Sequence[dict[str, Any]],
@@ -282,7 +304,15 @@ def map_checkpoints_to_units(
     temporal_patch_size: int = 2,
     only_zero_delay: bool = False,
 ) -> tuple[dict[int, list[tuple[dict[str, Any], float, float]]], list[float]]:
-    """Map every (question, delay) pair to the latest strictly causal temporal unit."""
+    """Map every (question, delay) pair to the latest strictly causal temporal unit.
+
+    Causal eligibility uses exact integer-microsecond semantics via
+    :func:`seconds_to_microseconds`: unit ``u`` is eligible iff
+    ``seconds_to_microseconds(unit_end_times[u]) <= seconds_to_microseconds(t0) + seconds_to_microseconds(d)``
+    (zero floating-point tolerance / ``+ 1e-6`` slack).
+    """
+    if int(temporal_patch_size) <= 0:
+        raise ValueError(f"temporal_patch_size must be positive, got {temporal_patch_size!r}")
     sampled_ts = [float(t) for t in prepared.metadata["sampled_timestamps_seconds"]]
     n_units = int(prepared.units)
     if not sampled_ts or n_units <= 0:
@@ -291,19 +321,23 @@ def map_checkpoints_to_units(
     for u in range(n_units):
         last_frame_idx = min((u + 1) * temporal_patch_size - 1, len(sampled_ts) - 1)
         unit_end_times.append(sampled_ts[last_frame_idx])
+    unit_end_times_us = [seconds_to_microseconds(end_t) for end_t in unit_end_times]
 
     schedule: dict[int, list[tuple[dict[str, Any], float, float]]] = defaultdict(list)
     for q in questions:
         t0 = float(q["t0_seconds"])
+        t0_us = seconds_to_microseconds(t0)
         delays = [0.0] if only_zero_delay else [float(d) for d in q["delays_seconds"]]
         for d in delays:
             tq = t0 + d
-            # Strictly causal: every frame inside unit u must have timestamp <= tq.
-            valid_units = [u for u, end_t in enumerate(unit_end_times) if end_t <= tq + 1e-6]
+            query_us = t0_us + seconds_to_microseconds(d)
+            # Strictly causal in exact integer microseconds: unit_end_us <= query_us (zero slack).
+            valid_units = [u for u, end_us in enumerate(unit_end_times_us) if end_us <= query_us]
             if not valid_units:
                 raise ValueError(
-                    f"No causal unit available for {q['sample_id']} at tq={tq}s "
-                    f"(earliest unit_end_seconds={unit_end_times[0]}s; strict causality requires unit_end_seconds <= tq)."
+                    f"No causal unit available for {q['sample_id']} at tq={tq}s (query_us={query_us}) "
+                    f"(earliest unit_end_seconds={unit_end_times[0]}s, unit_end_us={unit_end_times_us[0]}; "
+                    "strict causality requires unit_end_us <= query_us)."
                 )
             unit_idx = valid_units[-1]
             schedule[unit_idx].append((q, d, tq))

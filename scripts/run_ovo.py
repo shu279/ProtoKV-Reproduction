@@ -34,6 +34,7 @@ from attention_prototype.checkpoint_guardrails import (
     build_expected_plan,
     compute_effective_max_new_tokens,
     compute_run_identity,
+    inspect_record_duplicates,
     validate_checkpoint_for_resume,
     verify_plan_completeness,
     write_checkpoint_atomic,
@@ -1233,7 +1234,14 @@ def _run_single_pass_episode(
 def expand_checkpoint_records(payload: Mapping[str, Any], *, stage: str, arm: str) -> list[dict[str, Any]]:
     """Expand one per-video checkpoint JSON into flat records, separating unmodified baseline from diagnostics."""
     flat: list[dict[str, Any]] = []
-    for r in payload.get("records", []):
+    raw_records = list(payload.get("records", []))
+    raw_dup_info = inspect_record_duplicates(raw_records)
+    if raw_dup_info["conflicting_duplicate_count"] > 0:
+        raise ValueError(
+            f"[run_ovo] Conflicting duplicate raw record(s) in checkpoint: "
+            f"{list(raw_dup_info['conflicts'].items())[:5]}"
+        )
+    for r in raw_records:
         base = dict(r)
         base["stage"] = stage
         base["arm"] = arm
@@ -1888,6 +1896,31 @@ def _load_jsonl(path: Path) -> list[dict[str, Any]]:
     return rows
 
 
+def _validate_ovo_arm_records(arm_dir: Path, recs: Sequence[Mapping[str, Any]], *, stage_label: str) -> None:
+    """Reject duplicate records and missing planned modes recorded in arm_meta.json."""
+    dup_info = inspect_record_duplicates(recs, mode_field="eval_mode")
+    if dup_info["duplicate_count"] > 0:
+        raise ValueError(
+            f"[run_ovo:{stage_label}/{arm_dir.name}] Duplicate record(s) detected "
+            f"(duplicates={dup_info['duplicate_count']}, conflicts={dup_info['conflicting_duplicate_count']}): "
+            f"{list(dup_info['duplicates'].items())[:5]}"
+        )
+    meta_path = arm_dir / "arm_meta.json"
+    if meta_path.is_file():
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        planned_modes = meta.get("modes")
+        if isinstance(planned_modes, list) and planned_modes:
+            mode_to_eval = {"near": "swa", "protokv": "protokv_log_mass"}
+            expected_eval_modes = {mode_to_eval.get(str(m), str(m)) for m in planned_modes}
+            present_eval_modes = {str(r["eval_mode"]) for r in recs}
+            missing_eval = sorted(expected_eval_modes - present_eval_modes)
+            if missing_eval:
+                raise ValueError(
+                    f"[run_ovo:{stage_label}/{arm_dir.name}] Missing planned eval_modes from arm_meta.json: "
+                    f"{missing_eval}"
+                )
+
+
 def analyze_output_dir(
     output_dir: Path,
     *,
@@ -1906,6 +1939,7 @@ def analyze_output_dir(
         for arm_dir in sorted(p for p in s1_dir.iterdir() if p.is_dir() and (p / "records.jsonl").is_file()):
             arm = arm_dir.name
             recs = _load_jsonl(arm_dir / "records.jsonl")
+            _validate_ovo_arm_records(arm_dir, recs, stage_label="stage1_swa_align")
             by_em: dict[str, list[dict[str, Any]]] = defaultdict(list)
             for r in recs:
                 by_em[str(r["eval_mode"])].append(r)
@@ -1940,6 +1974,7 @@ def analyze_output_dir(
     if s2_dir.exists():
         for arm_dir in sorted(p for p in s2_dir.iterdir() if p.is_dir() and (p / "records.jsonl").is_file()):
             recs = _load_jsonl(arm_dir / "records.jsonl")
+            _validate_ovo_arm_records(arm_dir, recs, stage_label="stage2_table1_d0")
             by_em = defaultdict(list)
             for r in recs:
                 by_em[str(r["eval_mode"])].append(r)
@@ -1985,6 +2020,7 @@ def analyze_output_dir(
     if s3_dir.exists():
         for arm_dir in sorted(p for p in s3_dir.iterdir() if p.is_dir() and (p / "records.jsonl").is_file()):
             recs = _load_jsonl(arm_dir / "records.jsonl")
+            _validate_ovo_arm_records(arm_dir, recs, stage_label="stage3_fig3_delay")
             delays = sorted({float(r["delay_seconds"]) for r in recs})
             by_em_delay: dict[tuple[str, float], list[dict[str, Any]]] = defaultdict(list)
             for r in recs:

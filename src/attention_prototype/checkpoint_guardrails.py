@@ -526,6 +526,177 @@ def build_expected_plan(
     return expected
 
 
+_CONFLICT_EXACT_FIELDS: tuple[str, ...] = (
+    "video_id",
+    "dataset",
+    "task",
+    "answer",
+    "prediction",
+    "parsed_answer",
+    "lead_parsed_answer",
+    "choice_prediction",
+    "strict_correct",
+    "official_correct",
+    "nll_choice_correct",
+    "judge_correct",
+    "judge_pred",
+    "judge_score",
+    "judge_parse_ok",
+    "lexical_exact",
+    "degenerate_repetition",
+)
+
+_CONFLICT_FLOAT_FIELDS: tuple[str, ...] = (
+    "token_f1",
+    "lexical_token_f1",
+    "lexical_rouge_l_f1",
+)
+
+
+def _extract_record_nll(rec: Mapping[str, Any]) -> float | None:
+    val = rec.get("answer_nll")
+    if val is None:
+        val = rec.get("nll")
+    if val is None:
+        return None
+    f = float(val)
+    return f if math.isfinite(f) else None
+
+
+def find_record_outcome_conflicts(
+    rec_a: Mapping[str, Any],
+    rec_b: Mapping[str, Any],
+    *,
+    allow_post_judge_enrichment_on_b: bool = False,
+) -> list[str]:
+    """Return human-readable conflict descriptions between two records for the same key.
+
+    When ``allow_post_judge_enrichment_on_b=False`` (raw duplicate check), any
+    disagreement on predictions, scores, correctness, NLL, or nested diagnostic
+    entries is reported as a conflict.
+
+    When ``allow_post_judge_enrichment_on_b=True`` (nested diagnostic payload
+    ``rec_a`` vs preexisting expanded top-level diagnostic row ``rec_b``),
+    legitimate post-judge fields added to ``rec_b`` (e.g. ``judge_*`` or
+    recomputed ``lexical_*`` absent from ``rec_a``) are allowed, while any
+    contradiction on ``prediction``, NLL, choice/parsed answer, judge fields,
+    or (for binary or unjudged rows) ``strict_correct``/``official_correct`` is
+    reported as a conflict.
+    """
+    diffs: list[str] = []
+
+    is_binary = bool(
+        rec_b.get(
+            "is_binary",
+            rec_a.get("is_binary", str(rec_b.get("task", rec_a.get("task", ""))).endswith("(Y/N)")),
+        )
+    )
+    b_is_judged_open_ended = (not is_binary) and (rec_b.get("judge_correct") is not None)
+
+    for field in _CONFLICT_EXACT_FIELDS:
+        a_present = field in rec_a and rec_a[field] is not None
+        b_present = field in rec_b and rec_b[field] is not None
+        if allow_post_judge_enrichment_on_b:
+            if not a_present or not b_present:
+                continue
+            if b_is_judged_open_ended and field in ("official_correct", "strict_correct"):
+                continue
+        else:
+            if not a_present and not b_present:
+                continue
+        if rec_a.get(field) != rec_b.get(field):
+            diffs.append(f"{field}: {rec_a.get(field)!r} != {rec_b.get(field)!r}")
+
+    nll_a = _extract_record_nll(rec_a)
+    nll_b = _extract_record_nll(rec_b)
+    if allow_post_judge_enrichment_on_b:
+        if nll_a is not None and nll_b is not None and not math.isclose(nll_a, nll_b, rel_tol=1e-6, abs_tol=1e-6):
+            diffs.append(f"answer_nll: {nll_a!r} != {nll_b!r}")
+    else:
+        if (nll_a is None) != (nll_b is None) or (
+            nll_a is not None and nll_b is not None and not math.isclose(nll_a, nll_b, rel_tol=1e-6, abs_tol=1e-6)
+        ):
+            diffs.append(f"answer_nll: {nll_a!r} != {nll_b!r}")
+
+    for field in _CONFLICT_FLOAT_FIELDS:
+        va = rec_a.get(field)
+        vb = rec_b.get(field)
+        if allow_post_judge_enrichment_on_b:
+            if va is None or vb is None:
+                continue
+        else:
+            if va is None and vb is None:
+                continue
+        if (va is None) != (vb is None):
+            diffs.append(f"{field}: {va!r} != {vb!r}")
+        elif va is not None and vb is not None:
+            fa, fb = float(va), float(vb)
+            if not (math.isfinite(fa) and math.isfinite(fb) and math.isclose(fa, fb, rel_tol=1e-6, abs_tol=1e-6)):
+                diffs.append(f"{field}: {va!r} != {vb!r}")
+
+    if not allow_post_judge_enrichment_on_b:
+        alt_a = rec_a.get("alt_mass_bias_results") or rec_a.get("alt_mass_bias") or {}
+        alt_b = rec_b.get("alt_mass_bias_results") or rec_b.get("alt_mass_bias") or {}
+        if isinstance(alt_a, Mapping) and isinstance(alt_b, Mapping):
+            if set(alt_a.keys()) != set(alt_b.keys()):
+                diffs.append(f"alt_mass_bias keys: {sorted(alt_a.keys())!r} != {sorted(alt_b.keys())!r}")
+            else:
+                for ak in sorted(alt_a.keys()):
+                    va_alt = alt_a[ak]
+                    vb_alt = alt_b[ak]
+                    if isinstance(va_alt, Mapping) and isinstance(vb_alt, Mapping):
+                        sub_diffs = find_record_outcome_conflicts(
+                            va_alt, vb_alt, allow_post_judge_enrichment_on_b=False
+                        )
+                        for sd in sub_diffs:
+                            diffs.append(f"alt[{ak}].{sd}")
+                    elif va_alt != vb_alt:
+                        diffs.append(f"alt[{ak}]: {va_alt!r} != {vb_alt!r}")
+
+    return diffs
+
+
+def inspect_record_duplicates(
+    records: Sequence[Mapping[str, Any]],
+    *,
+    mode_field: str = "mode",
+    delay_field: str = "delay_seconds",
+    sample_id_field: str = "sample_id",
+) -> dict[str, Any]:
+    """Detect both identical and conflicting duplicate canonical keys in ``records``."""
+    grouped: dict[tuple[str, float, str], list[Mapping[str, Any]]] = {}
+    for rec in records:
+        key = (
+            str(rec[mode_field]),
+            round(float(rec.get(delay_field, 0.0)), 3),
+            str(rec[sample_id_field]),
+        )
+        grouped.setdefault(key, []).append(rec)
+
+    duplicates: dict[str, int] = {}
+    conflicts: dict[str, list[str]] = {}
+    for key, grp in sorted(grouped.items()):
+        if len(grp) <= 1:
+            continue
+        label = f"{key[0]}|{key[1]}|{key[2]}"
+        duplicates[label] = len(grp)
+        ref = grp[0]
+        key_diffs: list[str] = []
+        for idx, other in enumerate(grp[1:], start=1):
+            diffs = find_record_outcome_conflicts(ref, other, allow_post_judge_enrichment_on_b=False)
+            if diffs:
+                key_diffs.append(f"row#{idx}: " + "; ".join(diffs))
+        if key_diffs:
+            conflicts[label] = key_diffs
+
+    return {
+        "duplicate_count": len(duplicates),
+        "conflicting_duplicate_count": len(conflicts),
+        "duplicates": duplicates,
+        "conflicts": conflicts,
+    }
+
+
 def verify_plan_completeness(
     records: Sequence[Mapping[str, Any]],
     expected_keys: set[tuple[str, float, str]] | Sequence[tuple[str, float, str]],
@@ -552,13 +723,21 @@ def verify_plan_completeness(
         counts[(mode, delay, sid)] += 1
         present_modes.add(mode)
 
+    dup_info = inspect_record_duplicates(
+        records,
+        mode_field=mode_field,
+        delay_field=delay_field,
+        sample_id_field=sample_id_field,
+    )
+
     expected_modes = sorted({m for (m, _, _) in expected_set})
     missing_modes = [m for m in expected_modes if m not in present_modes]
     missing = sorted(k for k in expected_set if counts.get(k, 0) == 0)
     extra = sorted(k for k in counts if k not in expected_set)
     duplicates = {f"{m}|{d}|{s}": c for (m, d, s), c in sorted(counts.items()) if c > 1}
+    conflicts = dup_info["conflicts"]
 
-    ok = (len(missing) == 0) and (len(extra) == 0) and (len(duplicates) == 0)
+    ok = (len(missing) == 0) and (len(extra) == 0) and (len(duplicates) == 0) and (len(conflicts) == 0)
     report: dict[str, Any] = {
         "ok": ok,
         "expected_count": len(expected_set),
@@ -569,13 +748,17 @@ def verify_plan_completeness(
         "missing_count": len(missing),
         "extra_count": len(extra),
         "duplicate_count": len(duplicates),
+        "conflicting_duplicate_count": len(conflicts),
         "missing_sample": [f"{m}|{d}|{s}" for (m, d, s) in missing[:10]],
         "extra_sample": [f"{m}|{d}|{s}" for (m, d, s) in extra[:10]],
         "duplicates_sample": dict(list(duplicates.items())[:10]),
+        "conflicting_duplicates_sample": dict(list(conflicts.items())[:10]),
     }
 
     if strict and not ok:
         parts: list[str] = []
+        if conflicts:
+            parts.append(f"conflicting duplicates={len(conflicts)} (e.g. {list(conflicts.items())[:3]})")
         if missing_modes:
             parts.append(f"missing_modes={missing_modes}")
         if missing:

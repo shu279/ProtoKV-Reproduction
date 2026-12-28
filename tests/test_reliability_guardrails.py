@@ -1,12 +1,14 @@
-"""Independent 18-case CPU regression suite for evaluation reliability guardrails.
+"""Independent 26-case CPU regression suite for evaluation reliability guardrails.
 
 Tests evaluation reliability failure modes using purely synthetic in-memory / tmp_path
 fixtures (zero model weights, zero GPU, zero external datasets):
-  (A) Tests 1-4:  expand_records_with_diagnostics & judged-mode integrity (run_rvs)
-  (B) Tests 5-9:  Canonical identity_sha256 resume validation & append-only provenance
+  (A) Tests 1-4:   expand_records_with_diagnostics & judged-mode integrity (run_rvs)
+  (B) Tests 5-9:   Canonical identity_sha256 resume validation & append-only provenance
   (C) Tests 10-14: Strict aggregation completeness & anti-globbing
   (D) Tests 15-16: Strict causal map_checkpoints_to_units (delayed_query_eval.py)
   (E) Tests 17-18: Strict LLaVA verify_input_hash_parity (run_llava)
+  (F) Tests 19-26: Raw/nested duplicate conflict detection, execution-plan propagation,
+                   manifest validation, no mode inference, exact integer-microsecond timing
 """
 from __future__ import annotations
 
@@ -25,7 +27,10 @@ for _p in (str(SRC_DIR), str(SCRIPTS_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from attention_prototype.delayed_query_eval import map_checkpoints_to_units
+from attention_prototype.delayed_query_eval import (
+    map_checkpoints_to_units,
+    seconds_to_microseconds,
+)
 import run_rvs as rvs_runner
 import run_llava as llava_runner
 
@@ -850,4 +855,484 @@ def test_18_verify_input_hash_parity_passes_only_complete_valid_and_audits_full_
             bad_full_t0,
             expected_arms=["swa", "protokv_full", "full_t0"],
             expected_video_ids=["v1", "v2"],
+        )
+
+
+# ===========================================================================
+# (F) Tests 19-26: Raw/nested duplicate conflict detection, execution-plan
+#     propagation, manifest validation, no mode inference, exact microsecond timing
+# ===========================================================================
+
+def _make_rvs_manifest_and_rows(
+    tmp_path: Path,
+    *,
+    modes: tuple[str, ...] = ("near", "protokv"),
+    delays: tuple[float, ...] = (0.0, 1800.0),
+) -> tuple[Path, list[dict[str, Any]]]:
+    questions = [
+        {"sample_id": sid, "t0_seconds": 5.0, "delays_seconds": list(delays)}
+        for sid in ("s1", "s2")
+    ]
+    manifest_obj = {
+        "dataset": "rvs_ego",
+        "delays_seconds": list(delays),
+        "episodes": [{"video_id": "v1", "questions": questions}],
+    }
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest_obj), encoding="utf-8")
+    rows = [
+        {
+            "dataset": "rvs_ego",
+            "video_id": "v1",
+            "sample_id": q["sample_id"],
+            "mode": mode,
+            "delay_seconds": d,
+            "task": "Order Judging(Y/N)",
+            "is_binary": True,
+            "audit_tier": "strict_keep",
+            "strict_correct": True,
+            "official_correct": True,
+            "parsed_answer": "Yes",
+            "prediction": "Yes",
+            "answer": "Yes",
+            "answer_nll": 0.1,
+            "near_pre_t0_share": 0.5,
+        }
+        for mode in modes
+        for d in delays
+        for q in questions
+    ]
+    return manifest_path, rows
+
+
+@pytest.mark.parametrize("position", ["first", "last"])
+def test_19_rvs_conflicting_raw_duplicates_hard_stop_in_both_orders(tmp_path: Path, position: str) -> None:
+    man_path, rows = _make_rvs_manifest_and_rows(tmp_path)
+    conflict = dict(
+        rows[-1],
+        strict_correct=False,
+        official_correct=False,
+        parsed_answer="No",
+        prediction="No",
+        answer_nll=2.0,
+    )
+    rows.insert(0 if position == "first" else len(rows), conflict)
+    rec_path = tmp_path / "judged_records.jsonl"
+    rec_path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+    out_dir = tmp_path / f"out_{position}"
+    args = rvs_runner.build_arg_parser().parse_args([
+        "analyze",
+        "--dataset-spec", f"rvs_ego={rec_path}:{man_path}",
+        "--expected-modes", "near", "protokv",
+        "--output-dir", str(out_dir),
+        "--n-boot", "20",
+    ])
+    with pytest.raises(ValueError) as exc_info:
+        rvs_runner.cmd_analyze(args)
+    msg = str(exc_info.value).lower()
+    assert "duplicate" in msg and "conflict" in msg
+    assert not (out_dir / "summary.json").exists()
+
+    # Also verify conflicting duplicates on diagnostic rows hard-stop before expansion.
+    diag_a = dict(rows[1], mode="protokv_diag_zero", prediction="Yes", strict_correct=True, official_correct=True, answer_nll=0.2)
+    diag_b = dict(diag_a, prediction="No", strict_correct=False, official_correct=False, answer_nll=1.9)
+    with pytest.raises(ValueError) as exc_diag:
+        rvs_runner.expand_records_with_diagnostics([diag_a, diag_b])
+    msg_d = str(exc_diag.value).lower()
+    assert "duplicate" in msg_d and "conflict" in msg_d
+
+
+def test_20_rvs_identical_raw_duplicates_preserved_and_rejected_strictly(tmp_path: Path) -> None:
+    man_path, rows = _make_rvs_manifest_and_rows(tmp_path)
+    rows.append(dict(rows[-1]))  # 9 rows instead of 8 (identical duplicate)
+
+    expanded = rvs_runner.expand_records_with_diagnostics(rows)
+    assert len(expanded) == 9  # NEVER silently dropped!
+
+    report = rvs_runner.verify_record_completeness(
+        expanded,
+        expected_sample_ids=["s1", "s2"],
+        expected_modes=["near", "protokv"],
+        expected_delays_by_mode={"near": [0.0, 1800.0], "protokv": [0.0, 1800.0]},
+        strict=False,
+    )
+    assert report["ok"] is False
+    assert report["duplicate_count"] == 1
+    assert report["actual_count"] == 9
+    assert report["expected_count"] == 8
+
+    rec_path = tmp_path / "records.jsonl"
+    rec_path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    out_dir = tmp_path / "out_dup"
+    args = rvs_runner.build_arg_parser().parse_args([
+        "analyze",
+        "--dataset-spec", f"rvs_ego={rec_path}:{man_path}",
+        "--output-dir", str(out_dir),
+        "--n-boot", "20",
+    ])
+    with pytest.raises(ValueError, match="(?i)duplicate"):
+        rvs_runner.cmd_analyze(args)
+    assert not (out_dir / "summary.json").exists()
+
+
+def test_21_nested_vs_expanded_diagnostic_contradiction_rejected_while_post_judge_allowed() -> None:
+    base = _make_open_ended_record(
+        alt_key="alt_mass_bias_results",
+        alt_payload={
+            "split_log_mass": {
+                "prediction": "Clouds drifted.",
+                "answer_nll": 2.5,
+                "strict_correct": False,
+                "official_correct": False,
+            },
+        },
+    )
+    exp = rvs_runner.expand_records_with_diagnostics([base])
+    diag_row = [r for r in exp if r["mode"] == "protokv_diag_split_log_mass"][0]
+
+    # Legitimate post-judge open-ended fields on preexisting top-level diag row must be accepted cleanly.
+    judged_diag = dict(
+        diag_row,
+        judge_pred="yes",
+        judge_score=4,
+        judge_correct=True,
+        judge_parse_ok=True,
+        judge_parse_mode="python_dict",
+        judge_raw_text="{'pred': 'yes', 'score': 4}",
+    )
+    mixed_ok = rvs_runner.expand_records_with_diagnostics([base, judged_diag])
+    assert len(mixed_ok) == 2
+    assert {r["mode"] for r in mixed_ok} == {"protokv", "protokv_diag_split_log_mass"}
+
+    # Contradictory prediction between nested alt and preexisting top-level diag row must raise ValueError.
+    bad_pred_diag = dict(judged_diag, prediction="A car drove away.")
+    with pytest.raises(ValueError, match="(?i)conflict"):
+        rvs_runner.expand_records_with_diagnostics([base, bad_pred_diag])
+
+    # Contradictory NLL must also raise ValueError.
+    bad_nll_diag = dict(judged_diag, answer_nll=0.1)
+    with pytest.raises(ValueError, match="(?i)conflict"):
+        rvs_runner.expand_records_with_diagnostics([base, bad_nll_diag])
+
+    # Binary row with contradictory official_correct/strict_correct must raise ValueError.
+    bin_base = {
+        "dataset": "rvs_ego",
+        "video_id": "v1",
+        "sample_id": "q_bin",
+        "mode": "protokv",
+        "delay_seconds": 0.0,
+        "task": "Order Judging(Y/N)",
+        "is_binary": True,
+        "answer": "Yes",
+        "prediction": "Yes",
+        "strict_correct": True,
+        "official_correct": True,
+        "answer_nll": 0.2,
+        "alt_mass_bias": {
+            "zero": {
+                "prediction": "No",
+                "answer_nll": 1.1,
+                "strict_correct": False,
+                "official_correct": False,
+            },
+        },
+    }
+    bad_bin_diag = {
+        **{k: v for k, v in bin_base.items() if k != "alt_mass_bias"},
+        "mode": "protokv_diag_zero",
+        "prediction": "No",
+        "answer_nll": 1.1,
+        "strict_correct": True,
+        "official_correct": True,
+    }
+    with pytest.raises(ValueError, match="(?i)conflict"):
+        rvs_runner.expand_records_with_diagnostics([bin_base, bad_bin_diag])
+
+
+def test_22_cmd_judge_propagates_execution_plan_to_separate_output_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from attention_prototype import checkpoint_guardrails as cg
+
+    run_dir = tmp_path / "run_stage2"
+    judge_dir = tmp_path / "judged_stage2"
+    analysis_dir = tmp_path / "analysis_stage2"
+    run_dir.mkdir(parents=True)
+
+    man_path, rows = _make_rvs_manifest_and_rows(tmp_path, modes=("near", "protokv"))
+    # Add nested diagnostic on protokv rows and an open-ended question to exercise judging too.
+    man_obj = json.loads(man_path.read_text(encoding="utf-8"))
+    man_obj["episodes"][0]["questions"].append({
+        "sample_id": "s_oe",
+        "t0_seconds": 5.0,
+        "delays_seconds": [0.0, 1800.0],
+    })
+    man_path.write_text(json.dumps(man_obj), encoding="utf-8")
+    for mode in ("near", "protokv"):
+        for d in (0.0, 1800.0):
+            rec = _make_open_ended_record(
+                mode=mode,
+                sample_id="s_oe",
+                delay_seconds=d,
+                include_judge=False,
+                alt_key="alt_mass_bias_results" if mode == "protokv" else None,
+                alt_payload=(
+                    {"split_log_mass": {"prediction": "He walked away.", "answer_nll": 1.4, "strict_correct": False, "official_correct": False}}
+                    if mode == "protokv"
+                    else None
+                ),
+            )
+            rows.append(rec)
+    for r in rows:
+        if r["mode"] == "protokv" and r.get("is_binary"):
+            r["alt_mass_bias_results"] = {
+                "split_log_mass": {"prediction": "Yes", "answer_nll": 0.2, "strict_correct": True, "official_correct": True}
+            }
+
+    (run_dir / "records.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    man_sha = cg.hash_manifest_content(man_path)
+    plan = {
+        "schema_version": "execution_plan_v1",
+        "dataset": "rvs_ego",
+        "manifest_path": str(man_path),
+        "manifest_sha256": man_sha,
+        "modes": ["near", "protokv"],
+        "alt_mass_bias": ["split_log_mass"],
+        "diagnostic_modes": ["protokv_diag_split_log_mass"],
+        "max_videos": None,
+        "active_video_ids": ["v1"],
+        "delays_seconds": [0.0, 1800.0],
+        "zero_delay_only_modes": ["full_t0"],
+    }
+    (run_dir / "execution_plan.json").write_text(json.dumps(plan), encoding="utf-8")
+    (run_dir / "run_provenance.json").write_text(json.dumps({**plan, "status": "completed"}), encoding="utf-8")
+
+    monkeypatch.setattr(rvs_runner.QwenVideoBackend, "from_pretrained", lambda *a, **kw: object())
+    monkeypatch.setattr(
+        rvs_runner,
+        "judge_single_flash_vstream",
+        lambda backend, *, question, answer, prediction, cache: {
+            "judge_pred": "yes",
+            "judge_score": 4,
+            "judge_correct": True,
+            "judge_parse_ok": True,
+            "judge_parse_mode": "python_dict",
+            "judge_raw_text": "{'pred': 'yes', 'score': 4}",
+        },
+    )
+
+    j_args = rvs_runner.build_arg_parser().parse_args([
+        "judge",
+        "--run-dir", str(run_dir),
+        "--output-dir", str(judge_dir),
+        "--judge-cache", str(tmp_path / "judge_cache.json"),
+        "--device", "cpu",
+    ])
+    rvs_runner.cmd_judge(j_args)
+
+    assert (judge_dir / "execution_plan.json").is_file()
+    assert (judge_dir / "run_provenance.json").is_file()
+    j_plan = json.loads((judge_dir / "execution_plan.json").read_text(encoding="utf-8"))
+    assert j_plan["manifest_sha256"] == man_sha
+    assert j_plan["modes"] == ["near", "protokv"]
+    assert j_plan["diagnostic_modes"] == ["protokv_diag_split_log_mass"]
+    assert j_plan["active_video_ids"] == ["v1"]
+
+    # cmd_analyze WITHOUT --expected-modes must pick up propagated execution_plan.json and pass!
+    a_args = rvs_runner.build_arg_parser().parse_args([
+        "analyze",
+        "--dataset-spec", f"rvs_ego={judge_dir / 'judged_records.jsonl'}:{man_path}",
+        "--output-dir", str(analysis_dir),
+        "--n-boot", "20",
+    ])
+    rvs_runner.cmd_analyze(a_args)
+    summary = json.loads((analysis_dir / "summary.json").read_text(encoding="utf-8"))
+    comp = summary["datasets"]["rvs_ego"]["completeness"]
+    assert comp["ok"] is True
+    assert comp["plan_source"] == "sidecar_execution_plan"
+    assert comp["expected_count"] == 18  # 3 Qs x 2 delays x 3 modes (near, protokv, diag)
+
+    # Removing the diagnostic rows from judged_records.jsonl must now FAIL loudly!
+    judged_rows = [
+        json.loads(l) for l in (judge_dir / "judged_records.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()
+    ]
+    without_diag = [r for r in judged_rows if r["mode"] != "protokv_diag_split_log_mass"]
+    (judge_dir / "judged_records.jsonl").write_text("".join(json.dumps(r) + "\n" for r in without_diag), encoding="utf-8")
+    with pytest.raises(ValueError, match="(?i)missing|protokv_diag_split_log_mass"):
+        rvs_runner.cmd_analyze(a_args)
+
+
+def test_23_cmd_analyze_detects_missing_nonexistent_unreadable_and_wrong_manifest(tmp_path: Path) -> None:
+    man_path, rows = _make_rvs_manifest_and_rows(tmp_path)
+    rec_path = tmp_path / "records.jsonl"
+    rec_path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+    # 1. Omitted manifest in --dataset-spec
+    args_omitted = rvs_runner.build_arg_parser().parse_args([
+        "analyze",
+        "--dataset-spec", f"rvs_ego={rec_path}",
+        "--output-dir", str(tmp_path / "o1"),
+        "--n-boot", "20",
+    ])
+    with pytest.raises(ValueError, match="(?i)manifest"):
+        rvs_runner.cmd_analyze(args_omitted)
+
+    # 2. Nonexistent manifest path
+    args_missing = rvs_runner.build_arg_parser().parse_args([
+        "analyze",
+        "--dataset-spec", f"rvs_ego={rec_path}:{tmp_path / 'does_not_exist.json'}",
+        "--output-dir", str(tmp_path / "o2"),
+        "--n-boot", "20",
+    ])
+    with pytest.raises(ValueError, match="(?i)manifest"):
+        rvs_runner.cmd_analyze(args_missing)
+
+    # 3. Unreadable / invalid JSON manifest
+    bad_man = tmp_path / "bad_manifest.json"
+    bad_man.write_text("{not-json", encoding="utf-8")
+    args_bad = rvs_runner.build_arg_parser().parse_args([
+        "analyze",
+        "--dataset-spec", f"rvs_ego={rec_path}:{bad_man}",
+        "--output-dir", str(tmp_path / "o3"),
+        "--n-boot", "20",
+    ])
+    with pytest.raises(ValueError, match="(?i)manifest"):
+        rvs_runner.cmd_analyze(args_bad)
+
+    # 4. Wrong manifest SHA256 against sidecar execution_plan.json
+    other_man = tmp_path / "other_manifest.json"
+    other_man.write_text(
+        json.dumps({
+            "dataset": "rvs_ego",
+            "delays_seconds": [0.0, 1800.0],
+            "episodes": [{"video_id": "v1", "questions": [{"sample_id": "s1", "t0_seconds": 5.0, "delays_seconds": [0.0, 1800.0]}]}],
+        }),
+        encoding="utf-8",
+    )
+    (tmp_path / "execution_plan.json").write_text(
+        json.dumps({
+            "dataset": "rvs_ego",
+            "manifest_sha256": "0" * 64,
+            "modes": ["near", "protokv"],
+            "active_video_ids": ["v1"],
+        }),
+        encoding="utf-8",
+    )
+    args_wrong = rvs_runner.build_arg_parser().parse_args([
+        "analyze",
+        "--dataset-spec", f"rvs_ego={rec_path}:{other_man}",
+        "--output-dir", str(tmp_path / "o4"),
+        "--n-boot", "20",
+    ])
+    with pytest.raises(ValueError, match="(?i)sha256|mismatch"):
+        rvs_runner.cmd_analyze(args_wrong)
+
+
+def test_24_cmd_analyze_never_infers_modes_explicit_1arm_vs_legacy_2arm_default(tmp_path: Path) -> None:
+    man_path, near_only = _make_rvs_manifest_and_rows(tmp_path, modes=("near",))
+    rec_path = tmp_path / "near_only.jsonl"
+    rec_path.write_text("".join(json.dumps(r) + "\n" for r in near_only), encoding="utf-8")
+
+    # 1. Without provenance or --expected-modes, legacy default 2-arm ["near", "protokv"] rejects missing protokv!
+    args_default = rvs_runner.build_arg_parser().parse_args([
+        "analyze",
+        "--dataset-spec", f"rvs_ego={rec_path}:{man_path}",
+        "--output-dir", str(tmp_path / "out_fail"),
+        "--n-boot", "20",
+    ])
+    with pytest.raises(ValueError, match="(?i)missing_modes=.*protokv"):
+        rvs_runner.cmd_analyze(args_default)
+
+    # 2. Explicit 1-arm --expected-modes near succeeds with plan_source="cli_expected_modes".
+    out_1arm = tmp_path / "out_1arm"
+    args_1arm = rvs_runner.build_arg_parser().parse_args([
+        "analyze",
+        "--dataset-spec", f"rvs_ego={rec_path}:{man_path}",
+        "--expected-modes", "near",
+        "--output-dir", str(out_1arm),
+        "--n-boot", "20",
+    ])
+    rvs_runner.cmd_analyze(args_1arm)
+    comp_1arm = json.loads((out_1arm / "summary.json").read_text(encoding="utf-8"))["datasets"]["rvs_ego"]["completeness"]
+    assert comp_1arm["ok"] is True
+    assert comp_1arm["plan_source"] == "cli_expected_modes"
+
+    # 3. Legacy 2-arm control (near + protokv) succeeds with plan_source="legacy_default_2arm_plan".
+    man2_dir = tmp_path / "legacy_2arm"
+    man2_dir.mkdir()
+    man2_path, two_arm_rows = _make_rvs_manifest_and_rows(man2_dir, modes=("near", "protokv"))
+    rec2_path = man2_dir / "records.jsonl"
+    rec2_path.write_text("".join(json.dumps(r) + "\n" for r in two_arm_rows), encoding="utf-8")
+    args_2arm = rvs_runner.build_arg_parser().parse_args([
+        "analyze",
+        "--dataset-spec", f"rvs_ego={rec2_path}:{man2_path}",
+        "--output-dir", str(man2_dir / "out"),
+        "--n-boot", "20",
+    ])
+    rvs_runner.cmd_analyze(args_2arm)
+    comp_2arm = json.loads((man2_dir / "out" / "summary.json").read_text(encoding="utf-8"))["datasets"]["rvs_ego"]["completeness"]
+    assert comp_2arm["ok"] is True
+    assert comp_2arm["plan_source"] == "legacy_default_2arm_plan"
+
+    # 4. Sidecar provenance with empty/unknown modes must NEVER be treated as ok=True.
+    (tmp_path / "run_provenance.json").write_text(json.dumps({"modes": []}), encoding="utf-8")
+    with pytest.raises(ValueError, match="(?i)modes|unknown"):
+        rvs_runner.cmd_analyze(args_default)
+
+
+def test_25_exact_microsecond_causal_boundaries_minus1_zero_plus1() -> None:
+    assert seconds_to_microseconds(0.0) == 0
+    assert seconds_to_microseconds(1.999999) == 1_999_999
+    assert seconds_to_microseconds(2.0) == 2_000_000
+    assert seconds_to_microseconds(2.000001) == 2_000_001
+    with pytest.raises(ValueError):
+        seconds_to_microseconds(float("nan"))
+    with pytest.raises(ValueError):
+        seconds_to_microseconds(float("inf"))
+    with pytest.raises(ValueError):
+        seconds_to_microseconds(True)  # type: ignore[arg-type]
+
+    prepared = SimpleNamespace(units=2, metadata={"sampled_timestamps_seconds": [1.0, 2.0]})
+    for query_us, expected_unit in ((1_999_999, 0), (2_000_000, 1), (2_000_001, 1)):
+        sched, _ = map_checkpoints_to_units(
+            prepared,
+            [{"sample_id": f"q_{query_us}", "t0_seconds": query_us / 1_000_000, "delays_seconds": [0.0]}],
+            temporal_patch_size=1,
+        )
+        assert list(sched.keys()) == [expected_unit]
+
+    # Exact integer-microsecond addition avoids IEEE-754 float sum loss (0.1 + 0.7 == 0.7999999999999999 < 0.8).
+    prep_fp = SimpleNamespace(units=2, metadata={"sampled_timestamps_seconds": [0.4, 0.8]})
+    sched_fp, _ = map_checkpoints_to_units(
+        prep_fp,
+        [{"sample_id": "q_0p1_0p7", "t0_seconds": 0.1, "delays_seconds": [0.7]}],
+        temporal_patch_size=1,
+    )
+    assert list(sched_fp.keys()) == [1]
+
+
+def test_26_llava_aggregate_study_never_infers_arms_when_protokv_missing(tmp_path: Path) -> None:
+    manifest = {
+        "episodes": [
+            {
+                "video_id": "vid_0",
+                "questions": [{"sample_id": "s_0", "delays_seconds": [0.0]}],
+            },
+        ],
+    }
+    mpath = tmp_path / "manifest.json"
+    mpath.write_text(json.dumps(manifest), encoding="utf-8")
+    swa_dir = tmp_path / "raw" / "rvs_ego_36q" / "swa"
+    swa_dir.mkdir(parents=True)
+    (swa_dir / "vid_0.json").write_text(
+        json.dumps(_make_llava_payload(arm="swa", video_id="vid_0", sample_ids=("s_0",), delays=(0.0,))),
+        encoding="utf-8",
+    )
+    # Without expected_arms or launch_provenance.json, aggregate_study must NOT infer ["swa"] as complete!
+    with pytest.raises(ValueError, match="(?i)missing expected arm|protokv_full"):
+        llava_runner.aggregate_study(
+            tmp_path,
+            benchmarks=["rvs_ego_36q"],
+            manifests={"rvs_ego_36q": mpath},
+            n_boot=20,
+            n_perm=20,
         )
