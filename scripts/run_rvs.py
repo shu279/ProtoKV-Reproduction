@@ -1941,15 +1941,7 @@ def cmd_analyze(args: argparse.Namespace) -> None:
         if not raw_recs:
             raise ValueError(f"[{ds_name}] Records file is empty: {rec_path}")
 
-        # Verify manifest dataset matches records dataset when both are populated.
         man_dataset = man.get("dataset")
-        rec_datasets = {str(r["dataset"]) for r in raw_recs if r.get("dataset") is not None}
-        if man_dataset is not None and rec_datasets and str(man_dataset) not in rec_datasets:
-            raise ValueError(
-                f"[{ds_name}] Manifest dataset mismatch: manifest {man_path} declares "
-                f"dataset={man_dataset!r}, but records declare {sorted(rec_datasets)!r}."
-            )
-
         recs = expand_records_with_diagnostics(raw_recs)
 
         allow_unjudged = bool(getattr(args, "allow_unjudged_fallback", False))
@@ -1997,6 +1989,35 @@ def cmd_analyze(args: argparse.Namespace) -> None:
                         f"[{ds_name}] Delays mismatch against sidecar {sidecar_origin}: "
                         f"manifest delays {actual_delays} != plan delays {expected_delays}."
                     )
+
+        # Each question must stay in its original video cluster in every arm.
+        video_by_sample: dict[str, str] = {}
+        active = man["episodes"] if max_vids is None else man["episodes"][:int(max_vids)]
+        for ep in active:
+            vid = ep.get("video_id")
+            if vid is None or not str(vid).strip():
+                raise ValueError(f"[{ds_name}] Missing video_id in manifest episode.")
+            for q in ep["questions"]:
+                sid = str(q["sample_id"])
+                if sid in video_by_sample:
+                    raise ValueError(f"[{ds_name}] Duplicate sample_id in manifest: {sid!r}.")
+                video_by_sample[sid] = str(vid)
+
+        expected_dataset = str(man_dataset if man_dataset is not None else ds_name)
+        for row in recs:
+            sid = str(row["sample_id"])
+            if row.get("dataset") is None or str(row["dataset"]) != expected_dataset:
+                raise ValueError(
+                    f"[{ds_name}] Manifest dataset mismatch for sample {sid!r}: "
+                    f"expected {expected_dataset!r}, got {row.get('dataset')!r}."
+                )
+            if sid not in video_by_sample:
+                raise ValueError(f"[{ds_name}] Unexpected sample_id {sid!r} outside the active manifest.")
+            if row.get("video_id") is None or str(row["video_id"]) != video_by_sample[sid]:
+                raise ValueError(
+                    f"[{ds_name}] Manifest video_id mismatch for sample {sid!r}: "
+                    f"expected {video_by_sample[sid]!r}, got {row.get('video_id')!r}."
+                )
 
         # NEVER infer base_modes or diag_modes from observed records.
         # Precedence: (a) explicit CLI --expected-modes (+ optional --expected-diagnostics),

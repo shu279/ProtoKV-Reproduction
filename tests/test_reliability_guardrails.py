@@ -1336,3 +1336,44 @@ def test_26_llava_aggregate_study_never_infers_arms_when_protokv_missing(tmp_pat
             n_boot=20,
             n_perm=20,
         )
+
+
+@pytest.mark.parametrize("case", ["control", "wrong_video", "mixed_datasets"])
+def test_rvs_row_matches_manifest_video_and_dataset(tmp_path: Path, case: str) -> None:
+    manifest_path, rows = _make_rvs_manifest_and_rows(tmp_path, delays=(0.0,))
+    man = json.loads(manifest_path.read_text())
+    second = man["episodes"][0]["questions"].pop()
+    man["episodes"].append({"video_id": "v2", "questions": [second]})
+    manifest_path.write_text(json.dumps(man))
+    for row in rows:
+        if row["sample_id"] == second["sample_id"]:
+            row["video_id"] = "v2"
+    (tmp_path / "execution_plan.json").write_text(json.dumps({
+        "dataset": "rvs_ego", "active_video_ids": ["v1", "v2"],
+        "modes": ["near", "protokv"], "delays_seconds": [0.0],
+        "manifest_sha256": rvs_runner.hash_manifest_content(manifest_path),
+    }))
+    assert rows[-1]["video_id"] == "v2" and rows[-1]["mode"] == "protokv"
+    if case == "wrong_video":
+        rows[-1]["video_id"] = "v1"
+    elif case == "mixed_datasets":
+        rows[-1]["dataset"] = "rvs_movie"
+
+    data = tmp_path / "judged_records.jsonl"
+    data.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    out = tmp_path / "out"
+    args = rvs_runner.build_arg_parser().parse_args([
+        "analyze", "--dataset-spec", f"rvs_ego={data}:{manifest_path}",
+        "--output-dir", str(out), "--n-boot", "20",
+    ])
+    if case == "control":
+        rvs_runner.cmd_analyze(args)
+        result = json.loads((out / "summary.json").read_text())["datasets"]["rvs_ego"]
+        assert result["completeness"]["ok"]
+        for mode in ("near", "protokv"):
+            assert result["subsets"]["union_3type"][mode]["0.0"]["n_videos"] == 2
+    else:
+        reason = "video_id mismatch" if case == "wrong_video" else "dataset mismatch"
+        with pytest.raises(ValueError, match=reason):
+            rvs_runner.cmd_analyze(args)
+        assert not (out / "summary.json").exists()
