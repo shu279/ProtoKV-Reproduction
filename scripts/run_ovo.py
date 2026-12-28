@@ -29,6 +29,16 @@ for _p in (str(REPO_SRC), str(SCRIPTS_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+from attention_prototype.checkpoint_guardrails import (
+    append_launch_provenance,
+    build_expected_plan,
+    compute_effective_max_new_tokens,
+    compute_run_identity,
+    inspect_record_duplicates,
+    validate_checkpoint_for_resume,
+    verify_plan_completeness,
+    write_checkpoint_atomic,
+)
 from attention_prototype.delayed_query_eval import (
     _exact_mcnemar_p,
     map_checkpoints_to_units,
@@ -1224,7 +1234,14 @@ def _run_single_pass_episode(
 def expand_checkpoint_records(payload: Mapping[str, Any], *, stage: str, arm: str) -> list[dict[str, Any]]:
     """Expand one per-video checkpoint JSON into flat records, separating unmodified baseline from diagnostics."""
     flat: list[dict[str, Any]] = []
-    for r in payload.get("records", []):
+    raw_records = list(payload.get("records", []))
+    raw_dup_info = inspect_record_duplicates(raw_records)
+    if raw_dup_info["conflicting_duplicate_count"] > 0:
+        raise ValueError(
+            f"[run_ovo] Conflicting duplicate raw record(s) in checkpoint: "
+            f"{list(raw_dup_info['conflicts'].items())[:5]}"
+        )
+    for r in raw_records:
         base = dict(r)
         base["stage"] = stage
         base["arm"] = arm
@@ -1605,19 +1622,45 @@ def _identity_hash(
     model_cfg: ExperimentConfig,
     memory_cfg: ProtoKVConfig,
     alt_modes: Sequence[str],
+    *,
+    episodes: Sequence[Mapping[str, Any]] | None = None,
 ) -> str:
-    payload = {
-
-        "stage": stage,
-        "arm": arm,
-        "mode": mode,
-        "manifest_sha256": sha256(manifest_path),
-        "profile": asdict(profile),
-        "model": asdict(model_cfg),
-        "memory": asdict(memory_cfg),
-        "alt_modes": list(alt_modes) if mode == "protokv" else [],
-    }
-    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+    tok_meta = (
+        compute_effective_max_new_tokens(
+            episodes,
+            base_default=model_cfg.max_new_tokens,
+            override=profile.max_new_tokens,
+        )
+        if episodes is not None
+        else {"base_default_max_new_tokens": int(model_cfg.max_new_tokens), "effective_max_new_tokens_values": [int(profile.max_new_tokens)]}
+    )
+    _, digest = compute_run_identity(
+        runner="run_ovo",
+        stage=stage,
+        arm=arm,
+        mode=mode,
+        manifest_path_or_dict=manifest_path,
+        episodes=episodes,
+        only_zero_delay=(mode == "full_t0"),
+        model_config=model_cfg,
+        memory_config=memory_cfg,
+        seed=model_cfg.seed,
+        fps=profile.fps,
+        preprocessing_mode=f"{profile.sampling}__cap{profile.raw_token_cap}",
+        raw_token_cap=profile.raw_token_cap,
+        resolution={"min_pixels": profile.min_pixels, "max_pixels": profile.max_pixels},
+        budget_tokens=memory_cfg.context_tokens,
+        prompt_style=profile.prompt_style,
+        base_max_new_tokens=tok_meta["base_default_max_new_tokens"],
+        effective_max_new_tokens=tok_meta["effective_max_new_tokens_values"],
+        alt_mass_bias_modes=list(alt_modes) if mode == "protokv" else [],
+        extra_code_paths=[Path(__file__)],
+        extra={
+            "profile": asdict(profile),
+            "swa_sink_tokens": profile.swa_sink_tokens if mode == "near" else 0,
+        },
+    )
+    return digest
 
 
 def run_manifest_arm(
@@ -1648,7 +1691,10 @@ def run_manifest_arm(
     arm_dir = Path(output_dir) / stage / arm
     arm_dir.mkdir(parents=True, exist_ok=True)
     id_hashes = {
-        m: _identity_hash(manifest_path, stage, arm, m, profile, model_cfg, mem_cfg, alt_mass_bias_modes)
+        m: _identity_hash(
+            manifest_path, stage, arm, m, profile, model_cfg, mem_cfg, alt_mass_bias_modes,
+            episodes=episodes,
+        )
         for m in modes
     }
 
@@ -1698,9 +1744,12 @@ def run_manifest_arm(
             rec_dir.mkdir(parents=True, exist_ok=True)
             target = rec_dir / f"{safe_vid}__{mode}.json"
             if target.exists():
-                saved = json.loads(target.read_text(encoding="utf-8"))
-                if saved.get("identity_sha256") != id_hashes[mode]:
-                    raise ValueError(f"Checkpoint identity mismatch for {target}")
+                validate_checkpoint_for_resume(
+                    target,
+                    id_hashes[mode],
+                    expected_video_id=vid,
+                    expected_mode=mode,
+                )
             else:
                 todo.append(mode)
         if todo:
@@ -1742,14 +1791,14 @@ def run_manifest_arm(
                         prepared_cache=prepared_cache,
                         prefetched_frames=pf_map,
                     )
-                    atomic_json(
+                    write_checkpoint_atomic(
                         target,
                         {
-                            "identity_sha256": id_hashes[mode],
                             "stage": stage,
                             "arm": arm,
                             **res,
                         },
+                        identity_sha256=id_hashes[mode],
                     )
                     dt = time.perf_counter() - t_m
                     print(
@@ -1765,23 +1814,65 @@ def run_manifest_arm(
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
 
-    # Consolidate arm records into arm_dir/records.jsonl
+    # Consolidate arm records strictly from expected active episodes (never blindly glob).
     all_flat: list[dict[str, Any]] = []
     for mode in modes:
         rec_dir = arm_dir / mode / "video_records"
-        for f in sorted(rec_dir.glob("*.json")):
-            all_flat.extend(expand_checkpoint_records(json.loads(f.read_text(encoding="utf-8")), stage=stage, arm=arm))
+        expected_files = {
+            f"{re.sub(r'[^A-Za-z0-9_.-]+', '_', str(ep['video_id']))}__{mode}.json"
+            for ep in episodes
+        }
+        disk_files = {p.name for p in rec_dir.glob("*.json")}
+        unexpected = sorted(disk_files - expected_files)
+        missing = sorted(expected_files - disk_files)
+        if unexpected:
+            raise ValueError(f"[run_ovo] Unexpected/stale checkpoint files in {rec_dir}: {unexpected[:5]}")
+        if missing:
+            raise ValueError(f"[run_ovo] Missing expected checkpoint files in {rec_dir}: {missing[:5]}")
+        for fname in sorted(expected_files):
+            payload = validate_checkpoint_for_resume(
+                rec_dir / fname,
+                id_hashes[mode],
+                expected_mode=mode,
+            )
+            assert payload is not None
+            all_flat.extend(expand_checkpoint_records(payload, stage=stage, arm=arm))
+
+    diag_map = (
+        {"protokv": [f"protokv_{b}" for b in alt_mass_bias_modes if b != mem_cfg.mass_bias_mode]}
+        if ("protokv" in modes and alt_mass_bias_modes)
+        else {}
+    )
+    expected_keys = build_expected_plan(
+        manifest["episodes"],
+        modes=modes,
+        zero_delay_only_modes=("full_t0",),
+        diagnostic_modes_by_base=diag_map,
+        max_videos=max_videos,
+    )
+    completeness = verify_plan_completeness(
+        all_flat,
+        expected_keys,
+        strict=True,
+        context=f"run_ovo:{stage}/{arm}",
+    )
 
     out_jsonl = arm_dir / "records.jsonl"
-    with out_jsonl.open("w", encoding="utf-8") as fh:
+    tmp_jsonl = out_jsonl.with_suffix(".jsonl.tmp")
+    with tmp_jsonl.open("w", encoding="utf-8") as fh:
         for row in all_flat:
             fh.write(json.dumps(row, ensure_ascii=False) + "\n")
-    atomic_json(
+    tmp_jsonl.replace(out_jsonl)
+    append_launch_provenance(
         arm_dir / "arm_meta.json",
         {
             "stage": stage,
             "arm": arm,
             "modes": list(modes),
+            "max_videos": int(max_videos) if max_videos is not None else None,
+            "active_video_ids": [str(ep["video_id"]) for ep in episodes],
+            "identity_sha256_by_mode": id_hashes,
+            "completeness": completeness,
             "profile": asdict(profile),
             "manifest_path": str(manifest_path),
             "total_records": len(all_flat),
@@ -1805,6 +1896,31 @@ def _load_jsonl(path: Path) -> list[dict[str, Any]]:
     return rows
 
 
+def _validate_ovo_arm_records(arm_dir: Path, recs: Sequence[Mapping[str, Any]], *, stage_label: str) -> None:
+    """Reject duplicate records and missing planned modes recorded in arm_meta.json."""
+    dup_info = inspect_record_duplicates(recs, mode_field="eval_mode")
+    if dup_info["duplicate_count"] > 0:
+        raise ValueError(
+            f"[run_ovo:{stage_label}/{arm_dir.name}] Duplicate record(s) detected "
+            f"(duplicates={dup_info['duplicate_count']}, conflicts={dup_info['conflicting_duplicate_count']}): "
+            f"{list(dup_info['duplicates'].items())[:5]}"
+        )
+    meta_path = arm_dir / "arm_meta.json"
+    if meta_path.is_file():
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        planned_modes = meta.get("modes")
+        if isinstance(planned_modes, list) and planned_modes:
+            mode_to_eval = {"near": "swa", "protokv": "protokv_log_mass"}
+            expected_eval_modes = {mode_to_eval.get(str(m), str(m)) for m in planned_modes}
+            present_eval_modes = {str(r["eval_mode"]) for r in recs}
+            missing_eval = sorted(expected_eval_modes - present_eval_modes)
+            if missing_eval:
+                raise ValueError(
+                    f"[run_ovo:{stage_label}/{arm_dir.name}] Missing planned eval_modes from arm_meta.json: "
+                    f"{missing_eval}"
+                )
+
+
 def analyze_output_dir(
     output_dir: Path,
     *,
@@ -1823,6 +1939,7 @@ def analyze_output_dir(
         for arm_dir in sorted(p for p in s1_dir.iterdir() if p.is_dir() and (p / "records.jsonl").is_file()):
             arm = arm_dir.name
             recs = _load_jsonl(arm_dir / "records.jsonl")
+            _validate_ovo_arm_records(arm_dir, recs, stage_label="stage1_swa_align")
             by_em: dict[str, list[dict[str, Any]]] = defaultdict(list)
             for r in recs:
                 by_em[str(r["eval_mode"])].append(r)
@@ -1857,6 +1974,7 @@ def analyze_output_dir(
     if s2_dir.exists():
         for arm_dir in sorted(p for p in s2_dir.iterdir() if p.is_dir() and (p / "records.jsonl").is_file()):
             recs = _load_jsonl(arm_dir / "records.jsonl")
+            _validate_ovo_arm_records(arm_dir, recs, stage_label="stage2_table1_d0")
             by_em = defaultdict(list)
             for r in recs:
                 by_em[str(r["eval_mode"])].append(r)
@@ -1902,6 +2020,7 @@ def analyze_output_dir(
     if s3_dir.exists():
         for arm_dir in sorted(p for p in s3_dir.iterdir() if p.is_dir() and (p / "records.jsonl").is_file()):
             recs = _load_jsonl(arm_dir / "records.jsonl")
+            _validate_ovo_arm_records(arm_dir, recs, stage_label="stage3_fig3_delay")
             delays = sorted({float(r["delay_seconds"]) for r in recs})
             by_em_delay: dict[tuple[str, float], list[dict[str, Any]]] = defaultdict(list)
             for r in recs:

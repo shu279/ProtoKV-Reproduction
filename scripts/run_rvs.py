@@ -26,6 +26,18 @@ if str(REPO_SRC) not in sys.path:
 import numpy as np
 import torch
 
+from attention_prototype.checkpoint_guardrails import (
+    append_launch_provenance,
+    build_expected_plan,
+    compute_effective_max_new_tokens,
+    compute_run_identity,
+    find_record_outcome_conflicts,
+    hash_manifest_content,
+    inspect_record_duplicates,
+    validate_checkpoint_for_resume,
+    verify_plan_completeness,
+    write_checkpoint_atomic,
+)
 from attention_prototype.delayed_query_audit import (
     audit_question,
     exact_mcnemar_p,
@@ -832,22 +844,154 @@ def build_stratified_spot_check_sample(
 # ---------------------------------------------------------------------------
 # 5. Record flattening & THREE-track statistical aggregation
 
+_ALT_STRIP_EXACT_FIELDS: frozenset[str] = frozenset({
+    "prediction",
+    "answer_nll",
+    "nll",
+    "choice_prediction",
+    "choice_nlls",
+    "strict_correct",
+    "official_correct",
+    "parsed_answer",
+    "lead_parsed_answer",
+    "nll_choice_correct",
+    "token_f1",
+    "rouge_l_f1",
+    "exact_match",
+    "normalized_exact",
+    "degenerate_repetition",
+    "generation_anomaly",
+    "anomaly",
+    "attention_diagnostics",
+    "attention_summary",
+    "ttft_seconds",
+    "e2e_latency_seconds",
+    "generated_ids",
+    "alt_mass_bias",
+    "alt_mass_bias_results",
+})
+
+_ALT_STRIP_PREFIXES: tuple[str, ...] = ("judge_", "lexical_")
+
+
+def _strip_answer_dependent_fields(record: Mapping[str, Any]) -> dict[str, Any]:
+    """Copy only shared input/context metadata, stripping answer/judge/lexical fields."""
+    return {
+        k: v
+        for k, v in record.items()
+        if k not in _ALT_STRIP_EXACT_FIELDS and not k.startswith(_ALT_STRIP_PREFIXES)
+    }
+
+
 def expand_records_with_diagnostics(
     records: Sequence[Mapping[str, Any]],
 ) -> list[dict[str, Any]]:
     """Expand records so unmodified Paper ProtoKV (log_mass) and read-only
-    diagnostics (split_log_mass, zero) are clearly separated mode rows."""
+    diagnostics (split_log_mass, zero) are clearly separated mode rows.
+
+    Guarantees:
+      - Separates raw input duplicate inspection from nested-diagnostic
+        de-duplication:
+        * Conflicting raw duplicates (same ``(mode, delay_seconds, sample_id)``
+          with differing predictions/scores/correctness/NLL) immediately raise
+          ``ValueError`` mentioning both ``duplicate`` and ``conflict``.
+        * Identical raw duplicates are NEVER silently dropped (all raw rows are
+          preserved so downstream completeness verification detects
+          ``duplicate_count > 0`` and fails strictly).
+      - When a top-level diagnostic row (``protokv_diag_*``) coexists with a
+        parent row's nested ``alt_mass_bias`` / ``alt_mass_bias_results``, no
+        synthetic duplicate is emitted AND both are cross-checked; any
+        contradiction raises ``ValueError``.
+      - Zero inheritance of answer-dependent / ``judge_*`` / ``lexical_*`` /
+        ``degenerate_repetition`` / ``token_f1`` fields from base ``protokv``.
+      - Recomputes lexical metrics from each diagnostic arm's own prediction.
+      - Preserves explicit valid ``judge_*`` fields if carried by the alt entry itself.
+      - Never mutates input record dicts.
+    """
+    raw_dup_info = inspect_record_duplicates(records)
+    if raw_dup_info["conflicting_duplicate_count"] > 0:
+        sample = list(raw_dup_info["conflicts"].items())[:5]
+        raise ValueError(
+            f"Conflicting duplicate raw record(s) detected before expansion "
+            f"({raw_dup_info['conflicting_duplicate_count']} conflicting key(s)): {sample}"
+        )
+
+    raw_rows_by_key: dict[tuple[str, float, str], list[Mapping[str, Any]]] = defaultdict(list)
+    for r in records:
+        key = (
+            str(r["mode"]),
+            round(float(r.get("delay_seconds", 0.0)), 3),
+            str(r["sample_id"]),
+        )
+        raw_rows_by_key[key].append(r)
+
+    generated_diag_keys: set[tuple[str, float, str]] = set()
     expanded: list[dict[str, Any]] = []
+
     for r in records:
         base = dict(r)
+        alt_res = r.get("alt_mass_bias_results")
+        alt_leg = r.get("alt_mass_bias")
+        alt_map: dict[str, Mapping[str, Any]] = {}
+        if isinstance(alt_res, Mapping):
+            for k, v in alt_res.items():
+                if isinstance(v, Mapping):
+                    alt_map[str(k)] = v
+        if isinstance(alt_leg, Mapping):
+            for k, v in alt_leg.items():
+                if not isinstance(v, Mapping):
+                    continue
+                ks = str(k)
+                if ks in alt_map:
+                    nested_diffs = find_record_outcome_conflicts(
+                        alt_map[ks], v, allow_post_judge_enrichment_on_b=False
+                    )
+                    if nested_diffs:
+                        raise ValueError(
+                            f"Conflicting duplicate nested diagnostic entries on "
+                            f"({base['mode']}, {round(float(base.get('delay_seconds', 0.0)), 3)}, {base['sample_id']}) "
+                            f"between alt_mass_bias_results[{ks!r}] and alt_mass_bias[{ks!r}]: {'; '.join(nested_diffs)}"
+                        )
+                else:
+                    alt_map[ks] = v
+
         base.setdefault("is_unmodified_paper_baseline", base.get("mode") == "protokv")
         base.setdefault("is_diagnostic_override", False)
+        if "alt_mass_bias" in base:
+            base["alt_mass_bias"] = {}
+        if "alt_mass_bias_results" in base:
+            base["alt_mass_bias_results"] = {}
+
+        # Preserve EVERY raw input row so identical raw duplicates reach completeness checks.
         expanded.append(base)
-        alt_map = base.get("alt_mass_bias_results") or base.get("alt_mass_bias")
-        if base.get("mode") == "protokv" and isinstance(alt_map, dict):
+
+        if base.get("mode") == "protokv" and alt_map:
             for alt_mode, alt_vals in alt_map.items():
-                alt_row = dict(base)
-                alt_row["mode"] = f"protokv_diag_{alt_mode}"
+                diag_mode = f"protokv_diag_{alt_mode}"
+                diag_key = (
+                    diag_mode,
+                    round(float(base.get("delay_seconds", 0.0)), 3),
+                    str(base["sample_id"]),
+                )
+                if diag_key in raw_rows_by_key:
+                    for existing_diag in raw_rows_by_key[diag_key]:
+                        diffs = find_record_outcome_conflicts(
+                            alt_vals,
+                            existing_diag,
+                            allow_post_judge_enrichment_on_b=True,
+                        )
+                        if diffs:
+                            raise ValueError(
+                                f"Conflicting duplicate/nested diagnostic record for key {diag_key}: "
+                                f"expanded top-level row contradicts nested {alt_mode!r} entry "
+                                f"({'; '.join(diffs)})"
+                            )
+                    continue
+                if diag_key in generated_diag_keys:
+                    continue
+
+                alt_row = _strip_answer_dependent_fields(base)
+                alt_row["mode"] = diag_mode
                 alt_row["is_unmodified_paper_baseline"] = False
                 alt_row["is_diagnostic_override"] = True
                 alt_row["diagnostic_mass_bias_mode"] = alt_mode
@@ -855,22 +999,46 @@ def expand_records_with_diagnostics(
                 alt_row["alt_mass_bias_results"] = {}
                 for k, v in alt_vals.items():
                     alt_row[k] = v
+
+                is_bin = bool(alt_row.get("is_binary", str(alt_row.get("task", "")).endswith("(Y/N)")))
+                if not is_bin and "prediction" in alt_row and "answer" in alt_row:
+                    lex = score_open_ended_lexical(str(alt_row["prediction"]), str(alt_row["answer"]))
+                    tok_f1 = float(lex.get("token_f1", 0.0))
+                    alt_row["lexical_token_f1"] = tok_f1
+                    alt_row["token_f1"] = tok_f1
+                    alt_row["lexical_rouge_l_f1"] = float(lex.get("rouge_l_f1", 0.0))
+                    alt_row["lexical_exact"] = bool(lex.get("exact_match", lex.get("normalized_exact", False)))
+                    alt_row["degenerate_repetition"] = bool(lex.get("degenerate_repetition", False))
+
                 expanded.append(alt_row)
+                generated_diag_keys.add(diag_key)
     return expanded
 
 
-def compute_unified_correctness(rec: Mapping[str, Any]) -> bool:
+def compute_unified_correctness(
+    rec: Mapping[str, Any],
+    *,
+    allow_unjudged_fallback: bool = False,
+) -> bool:
     """Primary unified correctness for 3-type retrospective union:
     - Binary (Whether Something Happened / Order Judging): exact yes/no match
-    - Open-ended (What event order): Flash-VStream 0-5 judge correctness (if judged)
-      falling back to official lexical match when unjudged.
+    - Open-ended (What event order): Flash-VStream 0-5 judge correctness.
+      In judged mode (default ``allow_unjudged_fallback=False``), unjudged
+      open-ended rows raise ``ValueError`` instead of silently coercing to
+      ``False`` or lexical fallback.
     """
     is_bin = bool(rec.get("is_binary", str(rec.get("task", "")).endswith("(Y/N)")))
     if is_bin:
         return bool(rec.get("strict_correct", rec.get("official_correct", False)))
     if "judge_correct" in rec and rec["judge_correct"] is not None:
         return bool(rec["judge_correct"])
-    return bool(rec.get("official_correct", False))
+    if allow_unjudged_fallback:
+        return bool(rec.get("official_correct", False))
+    raise ValueError(
+        f"Unjudged open-ended record encountered in judged mode: "
+        f"mode={rec.get('mode')!r}, sample_id={rec.get('sample_id')!r}, "
+        f"delay_seconds={rec.get('delay_seconds')!r} (missing judge_correct)."
+    )
 
 
 def summarize_bucket_3tracks(
@@ -878,6 +1046,7 @@ def summarize_bucket_3tracks(
     *,
     n_boot: int = 10000,
     seed: int = 0,
+    allow_unjudged_fallback: bool = False,
 ) -> dict[str, Any]:
     """Summarize a bucket of records across all three transparent metric tracks."""
     if not rows:
@@ -887,7 +1056,7 @@ def summarize_bucket_3tracks(
     by_vid: dict[str, list[float]] = defaultdict(list)
     uni_flags: list[float] = []
     for r in rows:
-        flag = 1.0 if compute_unified_correctness(r) else 0.0
+        flag = 1.0 if compute_unified_correctness(r, allow_unjudged_fallback=allow_unjudged_fallback) else 0.0
         uni_flags.append(flag)
         by_vid[str(r["video_id"])].append(flag)
     vids = sorted(by_vid)
@@ -909,6 +1078,10 @@ def summarize_bucket_3tracks(
 
     # Track (b): Flash-VStream 0-5 rubric accuracy & mean 0-5 score on open-ended (and all judged)
     oe_judged = [r for r in oe_rows if r.get("judge_correct") is not None]
+    if oe_rows and len(oe_judged) != len(oe_rows) and not allow_unjudged_fallback:
+        raise ValueError(
+            f"Unjudged open-ended rows in bucket: {len(oe_rows) - len(oe_judged)}/{len(oe_rows)} missing judge_correct."
+        )
     oe_judge_acc = (
         float(np.mean([1.0 if bool(r["judge_correct"]) else 0.0 for r in oe_judged]))
         if oe_judged else None
@@ -942,7 +1115,10 @@ def summarize_bucket_3tracks(
         t_rows = [r for r in rows if str(r.get("task")) == task_name]
         if not t_rows:
             continue
-        t_flags = [1.0 if compute_unified_correctness(r) else 0.0 for r in t_rows]
+        t_flags = [
+            1.0 if compute_unified_correctness(r, allow_unjudged_fallback=allow_unjudged_fallback) else 0.0
+            for r in t_rows
+        ]
         t_nlls = [v for r in t_rows if (v := _get_nll(r)) is not None]
         t_scores = [float(r["judge_score"]) for r in t_rows if r.get("judge_score") is not None]
         per_task[task_name] = {
@@ -977,6 +1153,7 @@ def compute_paired_contrast_vs_swa(
     *,
     n_boot: int = 10000,
     seed: int = 0,
+    allow_unjudged_fallback: bool = False,
 ) -> dict[str, Any]:
     """Compute paired video-cluster delta, 95% CI, McNemar p, and cluster sign-flip p."""
     cand_by_id = {str(r["sample_id"]): r for r in cand_rows}
@@ -986,8 +1163,14 @@ def compute_paired_contrast_vs_swa(
         return {"n_paired": 0}
 
     vids = [str(cand_by_id[s]["video_id"]) for s in common]
-    c_flags = [1.0 if compute_unified_correctness(cand_by_id[s]) else 0.0 for s in common]
-    s_flags = [1.0 if compute_unified_correctness(swa_by_id[s]) else 0.0 for s in common]
+    c_flags = [
+        1.0 if compute_unified_correctness(cand_by_id[s], allow_unjudged_fallback=allow_unjudged_fallback) else 0.0
+        for s in common
+    ]
+    s_flags = [
+        1.0 if compute_unified_correctness(swa_by_id[s], allow_unjudged_fallback=allow_unjudged_fallback) else 0.0
+        for s in common
+    ]
     diffs = [c - s for c, s in zip(c_flags, s_flags)]
     diffs_by_vid: dict[str, list[float]] = defaultdict(list)
     for v, df in zip(vids, diffs):
@@ -1022,32 +1205,32 @@ def compute_paired_contrast_vs_swa(
 
 def verify_record_completeness(
     records: Sequence[Mapping[str, Any]],
-    expected_sample_ids: Sequence[str],
-    expected_modes: Sequence[str],
-    expected_delays_by_mode: Mapping[str, Sequence[float]],
+    expected_sample_ids: Sequence[str] = (),
+    expected_modes: Sequence[str] = (),
+    expected_delays_by_mode: Mapping[str, Sequence[float]] | None = None,
+    *,
+    expected_keys: set[tuple[str, float, str]] | None = None,
+    strict: bool = False,
+    context: str = "run_rvs",
 ) -> dict[str, Any]:
-    """Verify 0 missing and 0 duplicate (mode, delay_seconds, sample_id) records."""
-    counts: Counter[tuple[str, float, str]] = Counter()
-    for r in records:
-        key = (str(r["mode"]), round(float(r["delay_seconds"]), 3), str(r["sample_id"]))
-        counts[key] += 1
-
-    duplicates = {f"{m}|{d}|{s}": c for (m, d, s), c in counts.items() if c > 1}
-    missing: list[str] = []
-    for mode in expected_modes:
-        for d in expected_delays_by_mode.get(mode, ()):
-            d_key = round(float(d), 3)
-            for sid in expected_sample_ids:
-                if counts.get((mode, d_key, sid), 0) == 0:
-                    missing.append(f"{mode}|{d_key}|{sid}")
-
+    """Verify 0 missing, 0 extra, and 0 duplicate (mode, delay_seconds, sample_id) records."""
+    if expected_keys is None:
+        delays_map = expected_delays_by_mode or {}
+        expected_keys = {
+            (str(mode), round(float(d), 3), str(sid))
+            for mode in expected_modes
+            for d in delays_map.get(mode, ())
+            for sid in expected_sample_ids
+        }
+    report = verify_plan_completeness(
+        records,
+        expected_keys,
+        strict=strict,
+        context=context,
+    )
     return {
-        "ok": len(duplicates) == 0 and len(missing) == 0,
+        **report,
         "total_records": len(records),
-        "duplicate_count": len(duplicates),
-        "missing_count": len(missing),
-        "duplicates_sample": dict(list(duplicates.items())[:10]),
-        "missing_sample": missing[:10],
     }
 
 
@@ -1297,16 +1480,52 @@ def _run_manifest_modes(
     if max_videos is not None:
         episodes = episodes[: int(max_videos)]
 
+    tok_meta = compute_effective_max_new_tokens(
+        episodes,
+        base_default=model_cfg.max_new_tokens,
+        override=max_new_tokens,
+    )
+    identity_by_mode: dict[str, str] = {}
+    for mode in modes:
+        _, id_sha = compute_run_identity(
+            runner="run_rvs",
+            mode=mode,
+            manifest_path_or_dict=manifest_path,
+            episodes=episodes,
+            only_zero_delay=(mode == "full_t0"),
+            model_config=model_cfg,
+            memory_config=memory_cfg,
+            seed=model_cfg.seed,
+            fps=fps,
+            preprocessing_mode=preprocessing_mode,
+            raw_token_cap=raw_token_cap,
+            resolution={"min_pixels": model_cfg.min_pixels, "max_pixels": model_cfg.max_pixels},
+            budget_tokens=memory_cfg.context_tokens,
+            prompt_style=str(manifest.get("prompt_style", "unknown")),
+            base_max_new_tokens=tok_meta["base_default_max_new_tokens"],
+            effective_max_new_tokens=tok_meta["effective_max_new_tokens_values"],
+            alt_mass_bias_modes=alt_mass_bias if mode == "protokv" else (),
+            extra_code_paths=[Path(__file__)],
+        )
+        identity_by_mode[mode] = id_sha
+
     all_records: list[dict[str, Any]] = []
     t0_all = time.perf_counter()
 
     for mode in modes:
+        mode_sha = identity_by_mode[mode]
         for ep in episodes:
             vid = str(ep["video_id"])
             safe_vid = re.sub(r"[^A-Za-z0-9_.-]+", "_", vid)
             ckpt = rec_dir / f"{mode}__{safe_vid}.json"
-            if ckpt.exists():
-                payload = json.loads(ckpt.read_text(encoding="utf-8"))
+            existing = validate_checkpoint_for_resume(
+                ckpt,
+                mode_sha,
+                expected_video_id=vid,
+                expected_mode=mode,
+            )
+            if existing is not None:
+                payload = existing
                 print(f"RESUME {manifest['dataset']} {mode} {vid} ({len(payload['records'])} recs)", flush=True)
             else:
                 print(f"RUN {manifest['dataset']} {mode} {vid} ({len(ep['questions'])} Qs, preproc={preprocessing_mode})", flush=True)
@@ -1331,28 +1550,83 @@ def _run_manifest_modes(
                     rec.setdefault("ultra_strict_keep", bool(qmeta.get("ultra_strict_keep", False)))
                     rec.setdefault("prompt_style", qmeta.get("prompt_style", manifest.get("prompt_style", "unknown")))
                     rec.setdefault("preprocessing_mode", preprocessing_mode)
-                atomic_json(ckpt, payload)
+                write_checkpoint_atomic(ckpt, payload, identity_sha256=mode_sha)
             all_records.extend(payload["records"])
 
+    expected_keys = build_expected_plan(
+        manifest["episodes"],
+        modes=modes,
+        zero_delay_only_modes=("full_t0",),
+        max_videos=max_videos,
+    )
+    completeness = verify_plan_completeness(
+        all_records,
+        expected_keys,
+        strict=True,
+        context=f"run_rvs:{manifest['dataset']}",
+    )
+
     atomic_jsonl(output_dir / "records.jsonl", all_records)
+    manifest_sha = sha256(manifest_path)
+    plan_delays = sorted({
+        round(float(d), 3)
+        for ep in episodes
+        for q in ep.get("questions", [])
+        for d in q.get("delays_seconds", [0.0])
+    })
+    active_video_ids = [str(ep["video_id"]) for ep in episodes]
+    planned_diag_modes = (
+        [
+            f"protokv_diag_{a}"
+            for a in alt_mass_bias
+            if str(a) != str(memory_cfg.mass_bias_mode)
+        ]
+        if "protokv" in modes
+        else []
+    )
+    execution_plan = {
+        "schema_version": "execution_plan_v1",
+        "dataset": manifest["dataset"],
+        "manifest_path": str(manifest_path),
+        "manifest_resolved_path": str(manifest_path.resolve()),
+        "manifest_sha256": manifest_sha,
+        "modes": list(modes),
+        "alt_mass_bias": list(alt_mass_bias),
+        "diagnostic_modes": planned_diag_modes,
+        "max_videos": int(max_videos) if max_videos is not None else None,
+        "active_video_ids": active_video_ids,
+        "delays_seconds": plan_delays,
+        "zero_delay_only_modes": ["full_t0"],
+        "source_run_dir": str(output_dir),
+    }
+    atomic_json(output_dir / "execution_plan.json", execution_plan)
+
     prov = {
         "status": "completed",
         "dataset": manifest["dataset"],
         "manifest_path": str(manifest_path),
-        "manifest_sha256": sha256(manifest_path),
+        "manifest_sha256": manifest_sha,
         "config_path": str(config_path),
         "modes": list(modes),
+        "max_videos": int(max_videos) if max_videos is not None else None,
+        "active_video_ids": active_video_ids,
+        "delays_seconds": plan_delays,
+        "diagnostic_modes": planned_diag_modes,
+        "execution_plan": execution_plan,
         "fps": float(fps),
         "preprocessing_mode": preprocessing_mode,
         "raw_token_cap": int(raw_token_cap),
         "alt_mass_bias": list(alt_mass_bias),
+        "identity_sha256_by_mode": identity_by_mode,
+        **tok_meta,
+        "completeness": completeness,
         "model": asdict(model_cfg),
         "memory": asdict(memory_cfg),
         "total_records": len(all_records),
         "wall_seconds": time.perf_counter() - t0_all,
         "environment": environment(),
     }
-    atomic_json(output_dir / "run_provenance.json", prov)
+    append_launch_provenance(output_dir / "run_provenance.json", prov)
     return prov
 
 
@@ -1396,6 +1670,96 @@ def cmd_stage2_sweep(args: argparse.Namespace) -> None:
     print(json.dumps({"stage": "stage2_sweep", "total_records": prov["total_records"], "wall_seconds": prov["wall_seconds"]}, indent=2))
 
 
+def _normalize_diag_mode_names(raw_names: Sequence[str], *, base_bias: str = "log_mass") -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw_names:
+        name = str(item).strip()
+        if not name or name == base_bias:
+            continue
+        norm = name if name.startswith("protokv_diag_") else f"protokv_diag_{name}"
+        if norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+    return out
+
+
+def _extract_execution_plan_from_dir(source_dir: Path) -> tuple[dict[str, Any] | None, dict[str, Any] | None, str | None]:
+    """Load sidecar execution_plan.json / run_provenance.json (never inferring from records)."""
+    plan_path = source_dir / "execution_plan.json"
+    prov_path = source_dir / "run_provenance.json"
+    judge_meta_path = source_dir / "judge_metadata.json"
+
+    prov_data: dict[str, Any] | None = None
+    if prov_path.is_file():
+        try:
+            loaded = json.loads(prov_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise ValueError(f"Unreadable run_provenance.json at {prov_path}: {exc}") from exc
+        if not isinstance(loaded, dict):
+            raise ValueError(f"Invalid run_provenance.json at {prov_path}: expected JSON object.")
+        prov_data = loaded
+
+    if plan_path.is_file():
+        try:
+            plan_data = json.loads(plan_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise ValueError(f"Unreadable execution_plan.json at {plan_path}: {exc}") from exc
+        if not isinstance(plan_data, dict):
+            raise ValueError(f"Invalid execution_plan.json at {plan_path}: expected JSON object.")
+        if prov_data is not None:
+            p_sha = prov_data.get("manifest_sha256")
+            e_sha = plan_data.get("manifest_sha256")
+            if p_sha and e_sha and str(p_sha) != str(e_sha):
+                raise ValueError(
+                    f"Sidecar plan conflict in {source_dir}: execution_plan.json manifest_sha256 "
+                    f"({e_sha}) != run_provenance.json manifest_sha256 ({p_sha})."
+                )
+        return plan_data, prov_data, "sidecar_execution_plan"
+
+    if prov_data is not None:
+        embedded = prov_data.get("execution_plan")
+        if isinstance(embedded, dict):
+            return dict(embedded), prov_data, "sidecar_run_provenance"
+        base_bias = str((prov_data.get("memory") or {}).get("mass_bias_mode", "log_mass"))
+        raw_modes = prov_data.get("modes")
+        modes_list = [str(m) for m in raw_modes] if isinstance(raw_modes, list) else None
+        raw_alts = prov_data.get("alt_mass_bias")
+        alts_list = [str(a) for a in raw_alts] if isinstance(raw_alts, list) else []
+        raw_diags = prov_data.get("diagnostic_modes")
+        if isinstance(raw_diags, list):
+            diag_modes = _normalize_diag_mode_names(raw_diags, base_bias=base_bias)
+        elif modes_list and "protokv" in modes_list and alts_list:
+            diag_modes = _normalize_diag_mode_names(alts_list, base_bias=base_bias)
+        else:
+            diag_modes = []
+        synthesized = {
+            "schema_version": "execution_plan_v1",
+            "dataset": prov_data.get("dataset"),
+            "manifest_path": prov_data.get("manifest_path"),
+            "manifest_sha256": prov_data.get("manifest_sha256"),
+            "modes": modes_list,
+            "alt_mass_bias": alts_list,
+            "diagnostic_modes": diag_modes,
+            "max_videos": prov_data.get("max_videos"),
+            "active_video_ids": prov_data.get("active_video_ids"),
+            "delays_seconds": prov_data.get("delays_seconds"),
+            "zero_delay_only_modes": prov_data.get("zero_delay_only_modes", ["full_t0"]),
+            "source_run_dir": str(prov_data.get("source_run_dir", source_dir)),
+        }
+        return synthesized, prov_data, "sidecar_run_provenance"
+
+    if judge_meta_path.is_file():
+        try:
+            jmeta = json.loads(judge_meta_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise ValueError(f"Unreadable judge_metadata.json at {judge_meta_path}: {exc}") from exc
+        if isinstance(jmeta, dict) and isinstance(jmeta.get("execution_plan"), dict):
+            return dict(jmeta["execution_plan"]), None, "sidecar_judge_metadata"
+
+    return None, None, None
+
+
 def cmd_judge(args: argparse.Namespace) -> None:
     run_dir = Path(args.run_dir)
     out_dir = Path(args.output_dir)
@@ -1410,7 +1774,16 @@ def cmd_judge(args: argparse.Namespace) -> None:
         for line in (run_dir / "records.jsonl").read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
+    raw_dup_info = inspect_record_duplicates(raw_records)
+    if raw_dup_info["duplicate_count"] > 0:
+        raise ValueError(
+            f"Duplicate raw record(s) detected in {run_dir / 'records.jsonl'} before judging "
+            f"(duplicates={raw_dup_info['duplicate_count']}, "
+            f"conflicts={raw_dup_info['conflicting_duplicate_count']}): "
+            f"{list(raw_dup_info['duplicates'].items())[:5]}"
+        )
     expanded = expand_records_with_diagnostics(raw_records)
+    source_plan, source_prov, source_plan_origin = _extract_execution_plan_from_dir(run_dir)
 
     model_cfg, _ = load_unmodified_paper_24k_configs(Path(args.config), device=args.device)
     backend = QwenVideoBackend.from_pretrained(
@@ -1452,11 +1825,33 @@ def cmd_judge(args: argparse.Namespace) -> None:
     atomic_jsonl(out_dir / "judged_records.jsonl", expanded)
     spot = build_stratified_spot_check_sample(expanded, max_items=args.max_spot_checks, seed=0)
     atomic_json(out_dir / "spot_check_calibration.json", spot)
+
+    propagated_plan: dict[str, Any] | None = None
+    if source_plan is not None:
+        propagated_plan = {
+            **source_plan,
+            "source_run_dir": str(run_dir),
+            "judge_output_dir": str(out_dir),
+            "propagated_from": source_plan_origin,
+        }
+        atomic_json(out_dir / "execution_plan.json", propagated_plan)
+
+    if source_prov is not None and out_dir.resolve() != run_dir.resolve():
+        propagated_prov = {
+            **source_prov,
+            "source_run_dir": str(run_dir),
+            "judge_output_dir": str(out_dir),
+            "execution_plan": propagated_plan,
+        }
+        atomic_json(out_dir / "run_provenance.json", propagated_prov)
+
     meta = {
+        "source_run_dir": str(run_dir),
+        "judge_output_dir": str(out_dir),
+        "execution_plan_propagated": propagated_plan is not None,
+        "execution_plan": propagated_plan,
         "judge_model_id": model_cfg.model_id,
         "judge_model_revision": model_cfg.revision,
-
-
         "judge_prompt_sha256": FLASH_VSTREAM_JUDGE_PROMPT_SHA256,
         "judged_records": judged_count,
         "cache_size": len(cache),
@@ -1501,30 +1896,212 @@ def cmd_analyze(args: argparse.Namespace) -> None:
     table_tones: list[list[str]] = []
 
     for spec in args.dataset_spec:
-        # Format: dataset_name=judged_records.jsonl[:manifest.json]
+        # Format: dataset_name=judged_records.jsonl:manifest.json (manifest is REQUIRED)
+        if "=" not in spec:
+            raise ValueError(
+                f"Invalid --dataset-spec {spec!r}: expected 'dataset=records.jsonl:manifest.json'."
+            )
         ds_name, rest = spec.split("=", 1)
-        parts = rest.split(":")
-        rec_path = Path(parts[0])
-        man_path = Path(parts[1]) if len(parts) > 1 and parts[1] else None
+        if ":" not in rest:
+            raise ValueError(
+                f"[{ds_name}] Missing manifest path in --dataset-spec {spec!r}; "
+                "manifest is required for plan completeness verification."
+            )
+        rec_raw, man_raw = rest.rsplit(":", 1)
+        if not rec_raw.strip():
+            raise ValueError(f"[{ds_name}] Empty records path in --dataset-spec {spec!r}.")
+        if not man_raw.strip():
+            raise ValueError(
+                f"[{ds_name}] Empty manifest path in --dataset-spec {spec!r}; "
+                "manifest is required for plan completeness verification."
+            )
+        rec_path = Path(rec_raw)
+        man_path = Path(man_raw)
+        if not rec_path.is_file():
+            raise ValueError(f"[{ds_name}] Records path does not exist or is not a file: {rec_path}")
+        if not man_path.is_file():
+            raise ValueError(
+                f"[{ds_name}] Manifest path does not exist or is not a file: {man_path}"
+            )
+        try:
+            man = json.loads(man_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise ValueError(f"[{ds_name}] Unreadable or invalid manifest JSON at {man_path}: {exc}") from exc
+        if not isinstance(man, dict) or not isinstance(man.get("episodes"), list) or not man["episodes"]:
+            raise ValueError(
+                f"[{ds_name}] Invalid manifest at {man_path}: expected JSON object with non-empty 'episodes' list."
+            )
+        actual_manifest_sha = hash_manifest_content(man_path)
 
-        recs = [
+        raw_recs = [
             json.loads(line)
             for line in rec_path.read_text(encoding="utf-8").splitlines()
             if line.strip()
         ]
-        if not any(r.get("is_diagnostic_override") for r in recs):
-            recs = expand_records_with_diagnostics(recs)
+        if not raw_recs:
+            raise ValueError(f"[{ds_name}] Records file is empty: {rec_path}")
 
-        completeness = None
-        if man_path is not None and man_path.exists():
-            man = json.loads(man_path.read_text(encoding="utf-8"))
-            sids = [q["sample_id"] for ep in man["episodes"] for q in ep["questions"]]
-            modes_present = sorted({str(r["mode"]) for r in recs})
-            delays_by_mode = {
-                m: sorted({float(r["delay_seconds"]) for r in recs if str(r["mode"]) == m})
-                for m in modes_present
-            }
-            completeness = verify_record_completeness(recs, sids, modes_present, delays_by_mode)
+        man_dataset = man.get("dataset")
+        recs = expand_records_with_diagnostics(raw_recs)
+
+        allow_unjudged = bool(getattr(args, "allow_unjudged_fallback", False))
+        sidecar_plan, _sidecar_prov, sidecar_origin = _extract_execution_plan_from_dir(rec_path.parent)
+
+        max_vids = getattr(args, "max_videos", None)
+        if sidecar_plan is not None:
+            # Verify manifest SHA256, dataset, target videos, and delays against sidecar execution plan.
+            plan_sha = sidecar_plan.get("manifest_sha256")
+            if plan_sha and str(plan_sha) != actual_manifest_sha:
+                raise ValueError(
+                    f"[{ds_name}] Manifest SHA256 mismatch against sidecar {sidecar_origin}: "
+                    f"supplied {man_path} ({actual_manifest_sha}) != expected {plan_sha}."
+                )
+            plan_ds = sidecar_plan.get("dataset")
+            if plan_ds is not None and man_dataset is not None and str(plan_ds) != str(man_dataset):
+                raise ValueError(
+                    f"[{ds_name}] Manifest dataset mismatch against sidecar {sidecar_origin}: "
+                    f"manifest has {man_dataset!r} != plan {plan_ds!r}."
+                )
+            if max_vids is None and sidecar_plan.get("max_videos") is not None:
+                max_vids = int(sidecar_plan["max_videos"])
+
+            active_eps = list(man["episodes"][: int(max_vids)]) if max_vids is not None else list(man["episodes"])
+            plan_vids = sidecar_plan.get("active_video_ids")
+            if isinstance(plan_vids, list):
+                actual_vids = [str(ep["video_id"]) for ep in active_eps]
+                expected_vids = [str(v) for v in plan_vids]
+                if actual_vids != expected_vids:
+                    raise ValueError(
+                        f"[{ds_name}] Target video_ids mismatch against sidecar {sidecar_origin}: "
+                        f"manifest active videos {actual_vids[:5]} != plan videos {expected_vids[:5]}."
+                    )
+            plan_delays = sidecar_plan.get("delays_seconds")
+            if isinstance(plan_delays, list) and plan_delays:
+                expected_delays = sorted({round(float(d), 3) for d in plan_delays})
+                actual_delays = sorted({
+                    round(float(d), 3)
+                    for ep in active_eps
+                    for q in ep.get("questions", [])
+                    for d in q.get("delays_seconds", [0.0])
+                })
+                if actual_delays != expected_delays:
+                    raise ValueError(
+                        f"[{ds_name}] Delays mismatch against sidecar {sidecar_origin}: "
+                        f"manifest delays {actual_delays} != plan delays {expected_delays}."
+                    )
+
+        # Each question must stay in its original video cluster in every arm.
+        video_by_sample: dict[str, str] = {}
+        active = man["episodes"] if max_vids is None else man["episodes"][:int(max_vids)]
+        for ep in active:
+            vid = ep.get("video_id")
+            if vid is None or not str(vid).strip():
+                raise ValueError(f"[{ds_name}] Missing video_id in manifest episode.")
+            for q in ep["questions"]:
+                sid = str(q["sample_id"])
+                if sid in video_by_sample:
+                    raise ValueError(f"[{ds_name}] Duplicate sample_id in manifest: {sid!r}.")
+                video_by_sample[sid] = str(vid)
+
+        expected_dataset = str(man_dataset if man_dataset is not None else ds_name)
+        for row in recs:
+            sid = str(row["sample_id"])
+            if row.get("dataset") is None or str(row["dataset"]) != expected_dataset:
+                raise ValueError(
+                    f"[{ds_name}] Manifest dataset mismatch for sample {sid!r}: "
+                    f"expected {expected_dataset!r}, got {row.get('dataset')!r}."
+                )
+            if sid not in video_by_sample:
+                raise ValueError(f"[{ds_name}] Unexpected sample_id {sid!r} outside the active manifest.")
+            if row.get("video_id") is None or str(row["video_id"]) != video_by_sample[sid]:
+                raise ValueError(
+                    f"[{ds_name}] Manifest video_id mismatch for sample {sid!r}: "
+                    f"expected {video_by_sample[sid]!r}, got {row.get('video_id')!r}."
+                )
+
+        # NEVER infer base_modes or diag_modes from observed records.
+        # Precedence: (a) explicit CLI --expected-modes (+ optional --expected-diagnostics),
+        #             (b) sidecar execution_plan.json / run_provenance.json,
+        #             (c) manifest explicit modes, or explicit legacy 2-arm default ["near", "protokv"].
+        expected_modes_cli = getattr(args, "expected_modes", None)
+        expected_diags_cli = getattr(args, "expected_diagnostics", None)
+        prov_modes = (
+            [str(m) for m in sidecar_plan["modes"]]
+            if (sidecar_plan is not None and isinstance(sidecar_plan.get("modes"), list) and sidecar_plan["modes"])
+            else None
+        )
+        prov_diag_modes = (
+            _normalize_diag_mode_names(sidecar_plan["diagnostic_modes"])
+            if (sidecar_plan is not None and isinstance(sidecar_plan.get("diagnostic_modes"), list))
+            else (
+                _normalize_diag_mode_names(sidecar_plan["alt_mass_bias"])
+                if (sidecar_plan is not None and isinstance(sidecar_plan.get("alt_mass_bias"), list))
+                else []
+            )
+        )
+
+        if expected_modes_cli:
+            base_modes = [str(m) for m in expected_modes_cli]
+            if expected_diags_cli is not None:
+                diag_modes = _normalize_diag_mode_names(expected_diags_cli)
+            elif sidecar_plan is not None:
+                diag_modes = prov_diag_modes
+            else:
+                diag_modes = []
+            plan_source = (
+                f"cli_expected_modes+{sidecar_origin}" if sidecar_plan is not None else "cli_expected_modes"
+            )
+        elif sidecar_plan is not None:
+            if not prov_modes:
+                raise ValueError(
+                    f"[{ds_name}] Sidecar {sidecar_origin} in {rec_path.parent} has missing/empty 'modes'; "
+                    "cannot treat an unknown execution plan as verified. Pass --expected-modes explicitly."
+                )
+            base_modes = prov_modes
+            diag_modes = (
+                _normalize_diag_mode_names(expected_diags_cli)
+                if expected_diags_cli is not None
+                else prov_diag_modes
+            )
+            plan_source = str(sidecar_origin)
+        elif isinstance(man.get("modes"), list) and man["modes"]:
+            base_modes = [str(m) for m in man["modes"]]
+            if expected_diags_cli is not None:
+                diag_modes = _normalize_diag_mode_names(expected_diags_cli)
+            else:
+                man_diags = man.get("diagnostic_modes") or man.get("alt_mass_bias") or ()
+                diag_modes = _normalize_diag_mode_names(man_diags) if isinstance(man_diags, list) else []
+            plan_source = "manifest_modes"
+        else:
+            # Explicit legacy standard 2-arm comparison default (single-method runs require
+            # explicit --expected-modes or sidecar execution_plan/run_provenance).
+            base_modes = ["near", "protokv"]
+            diag_modes = (
+                _normalize_diag_mode_names(expected_diags_cli)
+                if expected_diags_cli is not None
+                else []
+            )
+            plan_source = "legacy_default_2arm_plan"
+
+        diag_map = {"protokv": diag_modes} if ("protokv" in base_modes and diag_modes) else {}
+        expected_keys = build_expected_plan(
+            man["episodes"],
+            modes=base_modes,
+            zero_delay_only_modes=("full_t0",),
+            diagnostic_modes_by_base=diag_map,
+            max_videos=max_vids,
+        )
+        completeness = verify_record_completeness(
+            recs,
+            expected_keys=expected_keys,
+            strict=True,
+            context=f"run_rvs:analyze:{ds_name}",
+        )
+        completeness["plan_source"] = plan_source
+        completeness["manifest_path"] = str(man_path)
+        completeness["manifest_sha256"] = actual_manifest_sha
+        completeness["expected_base_modes"] = list(base_modes)
+        completeness["expected_diagnostic_modes"] = list(diag_modes)
 
         ds_out: dict[str, Any] = {
             "records_path": str(rec_path),
@@ -1549,7 +2126,10 @@ def cmd_analyze(args: argparse.Namespace) -> None:
                 ds_out["subsets"][sub_name][mode] = {}
                 for d_str in sorted(by_mode_delay[mode], key=float):
                     ds_out["subsets"][sub_name][mode][d_str] = summarize_bucket_3tracks(
-                        by_mode_delay[mode][d_str], n_boot=args.n_boot, seed=args.seed,
+                        by_mode_delay[mode][d_str],
+                        n_boot=args.n_boot,
+                        seed=args.seed,
+                        allow_unjudged_fallback=allow_unjudged,
                     )
 
             # Paired contrasts vs SWA ("near")
@@ -1565,6 +2145,7 @@ def cmd_analyze(args: argparse.Namespace) -> None:
                                 by_mode_delay["near"][d_str],
                                 n_boot=args.n_boot,
                                 seed=args.seed,
+                                allow_unjudged_fallback=allow_unjudged,
                             )
 
             # Populate styled summary table rows for union_3type endpoints & key delays
@@ -1689,11 +2270,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_j.set_defaults(func=cmd_judge)
 
     p_a = sub.add_parser("analyze", help="Aggregate 3-track metrics, CIs, calibration audit, plots")
-    p_a.add_argument("--dataset-spec", nargs="+", required=True, help="dataset=judged_records.jsonl[:manifest.json]")
+    p_a.add_argument("--dataset-spec", nargs="+", required=True, help="dataset=judged_records.jsonl:manifest.json (manifest required)")
     p_a.add_argument("--output-dir", type=str, required=True)
     p_a.add_argument("--calibration-audit-json", type=str, default=None)
     p_a.add_argument("--n-boot", type=int, default=10000)
     p_a.add_argument("--seed", type=int, default=0)
+    p_a.add_argument("--max-videos", type=int, default=None)
+    p_a.add_argument("--expected-modes", nargs="+", default=None)
+    p_a.add_argument("--expected-diagnostics", nargs="*", default=None)
+    p_a.add_argument("--allow-unjudged-fallback", action="store_true")
     p_a.set_defaults(func=cmd_analyze)
 
     return p

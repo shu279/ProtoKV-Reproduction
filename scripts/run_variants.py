@@ -23,6 +23,15 @@ REPO_SRC = Path(__file__).resolve().parents[1] / "src"
 if str(REPO_SRC) not in sys.path:
     sys.path.insert(0, str(REPO_SRC))
 
+from attention_prototype.checkpoint_guardrails import (
+    append_launch_provenance,
+    build_expected_plan,
+    compute_effective_max_new_tokens,
+    compute_run_identity,
+    validate_checkpoint_for_resume,
+    verify_plan_completeness,
+    write_checkpoint_atomic,
+)
 from attention_prototype.delayed_query_audit import apply_delay_audit_to_manifest
 from attention_prototype.delayed_query_eval import (
     map_checkpoints_to_units,
@@ -502,28 +511,74 @@ def cmd_eval(args: argparse.Namespace) -> None:
     )
 
     backend = _load_backend(args.device, args.dtype, args.cache_dir)
-    atomic_json(out_dir / "run_meta.json", {
+
+    tok_meta = compute_effective_max_new_tokens(
+        episodes,
+        base_default=model_cfg.max_new_tokens,
+        override=args.max_new_tokens,
+    )
+    variant_identities: dict[str, str] = {}
+    for v in variants:
+        eff_cfg_v, policy_v, _ = resolve_variant(base_cfg, v)
+        _, v_sha = compute_run_identity(
+            runner="run_variants",
+            stage=args.dataset_name,
+            mode=v,
+            manifest_path_or_dict=manifest_path,
+            episodes=episodes,
+            model_config=model_cfg,
+            memory_config=eff_cfg_v,
+            seed=SEED,
+            fps=args.fps,
+            preprocessing_mode=f"raw_cap_{args.raw_token_cap or 'auto'}",
+            raw_token_cap=args.raw_token_cap,
+            resolution={"min_pixels": MIN_PIXELS, "max_pixels": MAX_PIXELS},
+            budget_tokens=args.budget_tokens,
+            prompt_style="official_ovo_br_template" if args.align_ovo_prompt else "manifest_default",
+            base_max_new_tokens=tok_meta["base_default_max_new_tokens"],
+            effective_max_new_tokens=tok_meta["effective_max_new_tokens_values"],
+            alt_mass_bias_modes=alt_biases if policy_v.memory_kind != "swa" else (),
+            extra_code_paths=[Path(__file__), REPO_SRC / "attention_prototype" / "paper_alg_variants.py"],
+            extra={
+                "apply_delay_audit": bool(args.apply_delay_audit),
+                "align_ovo_prompt": bool(args.align_ovo_prompt),
+                "policy": policy_v.to_dict(),
+            },
+        )
+        variant_identities[v] = v_sha
+
+    append_launch_provenance(out_dir / "run_meta.json", {
         "experiment": "variants_alg_ambiguities",
         "dataset": args.dataset_name,
         "manifest": str(manifest_path),
         "manifest_sha256": sha256(manifest_path),
         "variants": variants,
+        "active_video_ids": [str(ep["video_id"]) for ep in episodes],
         "alt_mass_bias_modes": alt_biases,
         "budget_tokens": args.budget_tokens,
         "fps": args.fps,
         "max_new_tokens": args.max_new_tokens,
         "align_ovo_prompt": bool(args.align_ovo_prompt),
         "raw_token_cap": args.raw_token_cap,
+        "identity_sha256_by_variant": variant_identities,
+        **tok_meta,
         "environment": environment(),
     })
 
     parity_checked = 0
     for idx, ep in enumerate(episodes, start=1):
         vid = str(ep["video_id"])
-        pending_variants = [
-            v for v in variants
-            if not (out_dir / "checkpoints" / f"{_safe_name(vid)}__{_safe_name(v)}.json").exists()
-        ]
+        pending_variants = []
+        for v in variants:
+            ckpt = out_dir / "checkpoints" / f"{_safe_name(vid)}__{_safe_name(v)}.json"
+            existing = validate_checkpoint_for_resume(
+                ckpt,
+                variant_identities[v],
+                expected_video_id=vid,
+                expected_mode=v,
+            )
+            if existing is None:
+                pending_variants.append(v)
         if not pending_variants and not (args.verify_baseline_parity and parity_checked < args.verify_baseline_parity):
             print(f"[SKIP] ({idx}/{len(episodes)}) {vid} all {len(variants)} variants complete", flush=True)
             continue
@@ -637,7 +692,7 @@ def cmd_eval(args: argparse.Namespace) -> None:
                 collect_l2_audit=do_audit,
             )
             ckpt_path = out_dir / "checkpoints" / f"{_safe_name(vid)}__{_safe_name(v)}.json"
-            atomic_json(ckpt_path, res)
+            write_checkpoint_atomic(ckpt_path, res, identity_sha256=variant_identities[v])
             max_d = max(float(r["delay_seconds"]) for r in res["records"])
             max_d_recs = [r for r in res["records"] if math.isclose(float(r["delay_seconds"]), max_d, abs_tol=1e-9)]
             acc = sum(1 for r in max_d_recs if r["official_correct"]) / max(len(max_d_recs), 1)
@@ -653,18 +708,35 @@ def cmd_eval(args: argparse.Namespace) -> None:
         if backend.device.type == "cuda":
             torch.cuda.empty_cache()
 
-    # Consolidate flat per-variant records + L2 audit summary across all completed checkpoints.
+    # Consolidate flat per-variant records + L2 audit summary strictly across ALL expected checkpoints.
     by_variant: dict[str, list[dict[str, Any]]] = defaultdict(list)
     l2_audits: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    all_consolidated: list[dict[str, Any]] = []
     for ep in episodes:
         vid = str(ep["video_id"])
         for v in variants:
             ckpt = out_dir / "checkpoints" / f"{_safe_name(vid)}__{_safe_name(v)}.json"
-            if ckpt.exists():
-                data = json.loads(ckpt.read_text(encoding="utf-8"))
-                by_variant[v].extend(data["records"])
-                if data.get("l2_merge_audit") is not None:
-                    l2_audits[v].append({"video_id": vid, **data["l2_merge_audit"]})
+            data = validate_checkpoint_for_resume(
+                ckpt,
+                variant_identities[v],
+                expected_video_id=vid,
+                expected_mode=v,
+            )
+            if data is None:
+                raise FileNotFoundError(f"[run_variants] Missing expected checkpoint during consolidation: {ckpt}")
+            by_variant[v].extend(data["records"])
+            all_consolidated.extend(data["records"])
+            if data.get("l2_merge_audit") is not None:
+                l2_audits[v].append({"video_id": vid, **data["l2_merge_audit"]})
+
+    expected_keys = build_expected_plan(episodes, modes=variants, zero_delay_only_modes=())
+    verify_plan_completeness(
+        all_consolidated,
+        expected_keys,
+        mode_field="variant",
+        strict=True,
+        context=f"run_variants:{args.dataset_name}",
+    )
     for v, recs in by_variant.items():
         atomic_json(out_dir / f"records_{_safe_name(v)}.json", {"variant": v, "count": len(recs), "records": recs})
     if l2_audits:
@@ -1067,17 +1139,32 @@ def cmd_analyze(args: argparse.Namespace) -> None:
             payload = json.loads(rf.read_text(encoding="utf-8"))
             by_var_all[payload["variant"]] = list(payload["records"])
 
+        meta_path = ds_dir / "run_meta.json"
+        if meta_path.is_file():
+            meta_data = json.loads(meta_path.read_text(encoding="utf-8"))
+            planned_variants = meta_data.get("variants")
+            if isinstance(planned_variants, list) and planned_variants:
+                missing_vars = sorted(set(str(v) for v in planned_variants) - set(by_var_all.keys()))
+                if missing_vars:
+                    raise ValueError(
+                        f"[{ds_label}] Missing planned variants from run_meta.json: {missing_vars}"
+                    )
+
         swa_all = by_var_all.get("swa_sink0")
         base_all = by_var_all.get("ingest_protokv_log__query_log_mass")
 
         # Strict completeness check on full-coverage arms at every delay point.
         if swa_all is not None:
             expected_pairs = {(str(r["sample_id"]), float(r["delay_seconds"])) for r in swa_all}
+            if len(swa_all) != len(expected_pairs):
+                raise ValueError(f"[{ds_label}] Duplicate records detected in swa_sink0")
             for v, recs in by_var_all.items():
                 if v == "reseed_on_merge_true" and len(recs) < len(swa_all):
                     # Partial raw-L2 sanity check allowed ONLY if explicitly documented as sanity subset.
                     continue
                 got_pairs = {(str(r["sample_id"]), float(r["delay_seconds"])) for r in recs}
+                if len(recs) != len(got_pairs):
+                    raise ValueError(f"[{ds_label}] Duplicate records detected in variant={v}")
                 missing = expected_pairs - got_pairs
                 extra = got_pairs - expected_pairs
                 if missing or extra:

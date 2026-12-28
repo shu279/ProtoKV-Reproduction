@@ -25,6 +25,16 @@ REPO_SRC = REPO_ROOT / "src"
 if str(REPO_SRC) not in sys.path:
     sys.path.insert(0, str(REPO_SRC))
 
+from attention_prototype.checkpoint_guardrails import (
+    append_launch_provenance,
+    build_expected_plan,
+    compute_effective_max_new_tokens,
+    compute_run_identity,
+    is_valid_sha256_hex,
+    validate_checkpoint_for_resume,
+    verify_plan_completeness,
+    write_checkpoint_atomic,
+)
 from attention_prototype.delayed_query_eval import (
     _exact_mcnemar_p,
     _flatten_records_with_alt,
@@ -769,32 +779,164 @@ def _paired_contrast(
     }
 
 
-def verify_input_hash_parity(video_payloads_by_arm: Mapping[str, Sequence[Mapping[str, Any]]]) -> dict[str, Any]:
-    """Confirm SWA and all ProtoKV arms consumed 100% bit-identical preprocessed video tensors."""
+_REQUIRED_INPUT_HASH_KEYS: tuple[str, ...] = (
+    "input_ids_sha256",
+    "position_ids_sha256",
+    "pixel_values_sha256",
+)
+
+
+def verify_input_hash_parity(
+    video_payloads_by_arm: Mapping[str, Sequence[Mapping[str, Any]]],
+    *,
+    expected_arms: Sequence[str] | None = None,
+    expected_video_ids: Sequence[str] | None = None,
+    strict: bool = True,
+) -> dict[str, Any]:
+    """Strictly confirm all non-``full_t0`` arms consumed bit-identical preprocessed video tensors,
+    while auditing ``full_t0`` separately (same expected videos, valid 64-hex hashes, 0 duplicates).
+    """
+    errors: list[str] = []
+    if not video_payloads_by_arm:
+        errors.append("video_payloads_by_arm is empty.")
+
+    present_arms = sorted(str(a) for a in video_payloads_by_arm.keys())
+    if expected_arms is not None:
+        exp_arm_set = {str(a) for a in expected_arms}
+        missing_arms = sorted(exp_arm_set - set(present_arms))
+        extra_arms = sorted(set(present_arms) - exp_arm_set)
+        if missing_arms:
+            errors.append(f"Missing expected arms: {missing_arms}")
+        if extra_arms:
+            errors.append(f"Unexpected extra arms: {extra_arms}")
+
+    non_full_arms = sorted(a for a in present_arms if a != "full_t0")
+    if not non_full_arms:
+        errors.append("No non-full_t0 arms present for cross-arm input hash parity check.")
+
     hashes_by_video: dict[str, dict[str, dict[str, str]]] = defaultdict(dict)
-    for arm, payloads in video_payloads_by_arm.items():
-        if arm == "full_t0":
-            continue  # full_t0 only streams up to t0 (not t0 + max_delay).
+    duplicate_videos: dict[str, list[str]] = defaultdict(list)
+    invalid_hashes: list[dict[str, Any]] = []
+    vids_by_arm: dict[str, set[str]] = {}
+
+    for arm in non_full_arms:
+        payloads = video_payloads_by_arm.get(arm) or []
+        seen: set[str] = set()
         for p in payloads:
             vid = str(p["video_id"])
+            if vid in seen:
+                duplicate_videos[arm].append(vid)
+                continue
+            seen.add(vid)
             meta = p.get("prepared_metadata") or {}
-            hashes_by_video[vid][arm] = {
-                "input_ids_sha256": str(meta.get("input_ids_sha256", "")),
-                "position_ids_sha256": str(meta.get("position_ids_sha256", "")),
-                "pixel_values_sha256": str(meta.get("pixel_values_sha256", "")),
-            }
+            hmap: dict[str, str] = {}
+            for key in _REQUIRED_INPUT_HASH_KEYS:
+                val = meta.get(key)
+                if not is_valid_sha256_hex(val):
+                    invalid_hashes.append({"arm": arm, "video_id": vid, "key": key, "value": val})
+                    hmap[key] = "" if val is None else str(val)
+                else:
+                    hmap[key] = val
+            hashes_by_video[vid][arm] = hmap
+        vids_by_arm[arm] = seen
+
+    if duplicate_videos:
+        errors.append(f"Duplicate videos detected in non-full_t0 arms: {dict(duplicate_videos)}")
+    if invalid_hashes:
+        errors.append(f"Missing/invalid 64-hex input hashes ({len(invalid_hashes)}): {invalid_hashes[:5]}")
+
+    if expected_video_ids is not None:
+        target_videos = sorted({str(v) for v in expected_video_ids})
+    else:
+        target_videos = sorted(hashes_by_video.keys())
+
+    if not target_videos:
+        errors.append("Zero target videos available for input hash parity check.")
+
+    target_set = set(target_videos)
+    missing_videos_by_arm: dict[str, list[str]] = {}
+    extra_videos_by_arm: dict[str, list[str]] = {}
+    for arm in non_full_arms:
+        got = vids_by_arm.get(arm, set())
+        miss = sorted(target_set - got)
+        ext = sorted(got - target_set)
+        if miss:
+            missing_videos_by_arm[arm] = miss
+        if ext:
+            extra_videos_by_arm[arm] = ext
+    if missing_videos_by_arm:
+        errors.append(f"Missing videos on arm(s): {missing_videos_by_arm}")
+    if extra_videos_by_arm:
+        errors.append(f"Unexpected extra videos on arm(s): {extra_videos_by_arm}")
+
     mismatches: list[dict[str, Any]] = []
-    for vid, arm_map in sorted(hashes_by_video.items()):
+    for vid in target_videos:
+        arm_map = hashes_by_video.get(vid, {})
+        if not arm_map:
+            continue
         ref_arm = next(iter(sorted(arm_map.keys())))
         ref_hash = arm_map[ref_arm]
         for arm, h in sorted(arm_map.items()):
             if h != ref_hash:
                 mismatches.append({"video_id": vid, "ref_arm": ref_arm, "arm": arm, "ref": ref_hash, "got": h})
-    return {
-        "checked_videos": len(hashes_by_video),
-        "all_match": len(mismatches) == 0,
-        "mismatches": mismatches,
+    if mismatches:
+        errors.append(f"Input hash mismatches across arms ({len(mismatches)}): {mismatches[:3]}")
+
+    # Audit full_t0 separately (streams only to max(t0), so valid hashes need not equal delayed arms).
+    full_t0_audit: dict[str, Any] = {
+        "present": "full_t0" in video_payloads_by_arm,
+        "checked_videos": 0,
+        "valid_hashes": True,
+        "missing_videos": [],
+        "extra_videos": [],
+        "duplicate_videos": [],
+        "invalid_hashes": [],
     }
+    if "full_t0" in video_payloads_by_arm:
+        ft_seen: set[str] = set()
+        ft_dups: list[str] = []
+        ft_invalid: list[dict[str, Any]] = []
+        for p in video_payloads_by_arm["full_t0"]:
+            vid = str(p["video_id"])
+            if vid in ft_seen:
+                ft_dups.append(vid)
+                continue
+            ft_seen.add(vid)
+            meta = p.get("prepared_metadata") or {}
+            for key in _REQUIRED_INPUT_HASH_KEYS:
+                val = meta.get(key)
+                if not is_valid_sha256_hex(val):
+                    ft_invalid.append({"arm": "full_t0", "video_id": vid, "key": key, "value": val})
+        ft_missing = sorted(target_set - ft_seen)
+        ft_extra = sorted(ft_seen - target_set)
+        ft_ok = not (ft_dups or ft_invalid or ft_missing or ft_extra)
+        full_t0_audit = {
+            "present": True,
+            "checked_videos": len(ft_seen),
+            "valid_hashes": ft_ok,
+            "missing_videos": ft_missing,
+            "extra_videos": ft_extra,
+            "duplicate_videos": ft_dups,
+            "invalid_hashes": ft_invalid,
+        }
+        if not ft_ok:
+            errors.append(
+                f"full_t0 separate audit failed: missing={ft_missing}, extra={ft_extra}, "
+                f"duplicates={ft_dups}, invalid_hashes={len(ft_invalid)}"
+            )
+
+    all_match = len(errors) == 0
+    result = {
+        "checked_videos": len(target_videos),
+        "checked_arms": non_full_arms,
+        "all_match": all_match,
+        "mismatches": mismatches,
+        "errors": errors,
+        "full_t0_audit": full_t0_audit,
+    }
+    if strict and not all_match:
+        raise ValueError("Input hash parity audit failed: " + "; ".join(errors))
+    return result
 
 
 def aggregate_benchmark_records(
@@ -803,13 +945,32 @@ def aggregate_benchmark_records(
     *,
     video_payloads_by_arm: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
     expected_sample_ids: set[str] | None = None,
+    expected_keys: set[tuple[str, float, str]] | None = None,
+    expected_arms: Sequence[str] | None = None,
+    expected_video_ids: Sequence[str] | None = None,
+    strict: bool = True,
     n_boot: int = 10_000,
     n_perm: int = 10_000,
 ) -> dict[str, Any]:
     """Aggregate all records (including read-only alt mass-bias modes) for one benchmark."""
     expanded = _flatten_records_with_alt([dict(r) for r in raw_records])
+    if strict and not expanded:
+        raise ValueError(f"[{benchmark}] No records available to aggregate.")
+    if expected_keys is not None:
+        verify_plan_completeness(
+            expanded,
+            expected_keys,
+            strict=strict,
+            context=f"run_llava:{benchmark}",
+        )
+
     modes = sorted({str(r["mode"]) for r in expanded})
     delays = sorted({float(r["delay_seconds"]) for r in expanded})
+
+    if strict and expected_arms is not None:
+        missing_arms = sorted(set(str(a) for a in expected_arms) - set(modes))
+        if missing_arms:
+            raise ValueError(f"[{benchmark}] Missing expected arms in records: {missing_arms}")
 
     coverage_audit: dict[str, Any] = {}
     by_mode: dict[str, dict[str, Any]] = {}
@@ -827,14 +988,20 @@ def aggregate_benchmark_records(
             sids = [str(r["sample_id"]) for r in part]
             dups = len(sids) - len(set(sids))
             missing = sorted(expected_sample_ids - set(sids)) if expected_sample_ids is not None else []
+            extra = sorted(set(sids) - expected_sample_ids) if expected_sample_ids is not None else []
             coverage_audit[m][dk] = {
                 "count": len(sids),
                 "unique_sample_ids": len(set(sids)),
                 "duplicate_sample_ids": dups,
                 "missing_sample_ids": missing,
+                "extra_sample_ids": extra,
             }
             if dups > 0:
                 raise RuntimeError(f"[{benchmark}] Duplicate sample_ids in {m}@{dk}s: {dups}")
+            if strict and missing:
+                raise ValueError(f"[{benchmark}] Missing {len(missing)} sample_ids in {m}@{dk}s: {missing[:5]}")
+            if strict and extra:
+                raise ValueError(f"[{benchmark}] Unexpected {len(extra)} sample_ids in {m}@{dk}s: {extra[:5]}")
             entry = _summarize_mode_delay(part)
             entry["delay_seconds"] = d
             entry["delay_minutes"] = d / 60.0
@@ -865,7 +1032,12 @@ def aggregate_benchmark_records(
                     paired_vs_protokv[m][dk] = _paired_contrast(ra, rb, n_boot=n_boot, n_perm=n_perm, seed=0)
 
     input_hash_audit = (
-        verify_input_hash_parity(video_payloads_by_arm)
+        verify_input_hash_parity(
+            video_payloads_by_arm,
+            expected_arms=expected_arms,
+            expected_video_ids=expected_video_ids,
+            strict=strict,
+        )
         if video_payloads_by_arm is not None else None
     )
 
@@ -1148,44 +1320,143 @@ def aggregate_study(
     *,
     benchmarks: Sequence[str],
     manifests: Mapping[str, Path],
+    expected_arms: Mapping[str, Sequence[str]] | None = None,
+    max_videos: int | None = None,
+    delays_override: Sequence[float] | None = None,
+    strict: bool = True,
     vm_metadata: Mapping[str, Any] | None = None,
     n_boot: int = 10_000,
     n_perm: int = 10_000,
 ) -> dict[str, Any]:
-    """Aggregate raw per-video JSON files into summary.json, records.jsonl, provenance.json, and PNGs."""
+    """Strictly aggregate per-video JSON checkpoints from the expected manifest/plan
+    into summary.json, records.jsonl, provenance.json, and PNGs.
+
+    Never blindly globs ``*.json``: rejects missing arms, missing videos,
+    unexpected/stale JSON files, and incomplete/duplicate sample_ids.
+    """
     benchmarks_summary: dict[str, Any] = {}
     all_records: list[dict[str, Any]] = []
 
     for bench in benchmarks:
-        expected_ids: set[str] | None = None
+        bench_dir = output_dir / "raw" / bench
+        if not bench_dir.exists():
+            raise FileNotFoundError(f"[{bench}] Missing raw benchmark directory: {bench_dir}")
+
+        mdata: dict[str, Any] | None = None
         if bench in manifests and manifests[bench].exists():
             mdata = json.loads(manifests[bench].read_text(encoding="utf-8"))
-            expected_ids = {
-                str(q["sample_id"])
-                for ep in mdata.get("episodes", [])
-                for q in ep.get("questions", [])
-            }
-        bench_dir = output_dir / "raw" / bench
+        elif strict:
+            raise FileNotFoundError(f"[{bench}] Manifest is required for strict plan aggregation.")
+
+        present_arm_dirs = sorted(p.name for p in bench_dir.iterdir() if p.is_dir())
+        unknown_arms = [a for a in present_arm_dirs if a not in ARM_SPECS]
+        if strict and unknown_arms:
+            raise ValueError(f"[{bench}] Unexpected/unknown arm directories in {bench_dir}: {unknown_arms}")
+
+        if expected_arms is not None and bench in expected_arms:
+            target_arms = list(expected_arms[bench])
+        else:
+            # Resolve planned arms from launch_provenance.json or explicit benchmark default_arms;
+            # NEVER infer expected arms from observed present_arm_dirs.
+            prov_arms: list[str] | None = None
+            prov_path = output_dir / "launch_provenance.json"
+            if prov_path.is_file():
+                prov_data = json.loads(prov_path.read_text(encoding="utf-8"))
+                history = prov_data.get("launch_history") if isinstance(prov_data, dict) else None
+                entries = history if isinstance(history, list) else ([prov_data] if isinstance(prov_data, dict) else [])
+                for entry in reversed(entries):
+                    if isinstance(entry, dict) and entry.get("benchmark") == bench and isinstance(entry.get("arms"), list):
+                        prov_arms = [str(a) for a in entry["arms"]]
+                        break
+            if prov_arms is not None:
+                target_arms = prov_arms
+            else:
+                default_arms = list(BENCHMARK_SPECS[bench]["default_arms"])
+                if "full_t0" in present_arm_dirs and "full_t0" not in default_arms:
+                    default_arms.append("full_t0")
+                target_arms = default_arms
+
+        missing_arm_dirs = sorted(set(target_arms) - set(present_arm_dirs))
+        extra_arm_dirs = sorted(set(present_arm_dirs) - set(target_arms))
+        if strict and missing_arm_dirs:
+            raise ValueError(f"[{bench}] Missing expected arm directories: {missing_arm_dirs}")
+        if strict and extra_arm_dirs:
+            raise ValueError(f"[{bench}] Unexpected/stale arm directories: {extra_arm_dirs}")
+
+        episodes = list(mdata.get("episodes", [])) if mdata is not None else []
+        if max_videos is not None:
+            episodes = episodes[: int(max_videos)]
+        expected_vids = [str(ep["video_id"]) for ep in episodes]
+        expected_filenames = {f"{safe_video_filename(vid)}.json": vid for vid in expected_vids}
+
         raw_records: list[dict[str, Any]] = []
         payloads_by_arm: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        if bench_dir.exists():
-            for arm_dir in sorted(p for p in bench_dir.iterdir() if p.is_dir()):
-                arm = arm_dir.name
-                for json_file in sorted(arm_dir.glob("*.json")):
-                    payload = json.loads(json_file.read_text(encoding="utf-8"))
-                    payloads_by_arm[arm].append(payload)
-                    for rec in payload.get("records", []):
-                        raw_records.append(rec)
-                        all_records.append(rec)
-        if raw_records:
-            benchmarks_summary[bench] = aggregate_benchmark_records(
-                bench,
-                raw_records,
-                video_payloads_by_arm=payloads_by_arm,
-                expected_sample_ids=expected_ids,
-                n_boot=n_boot,
-                n_perm=n_perm,
+
+        for arm in target_arms:
+            arm_dir = bench_dir / arm
+            if not arm_dir.is_dir():
+                raise ValueError(f"[{bench}] Missing expected arm directory: {arm_dir}")
+            disk_json_names = sorted(p.name for p in arm_dir.glob("*.json"))
+            if mdata is not None:
+                unexpected_files = sorted(set(disk_json_names) - set(expected_filenames.keys()))
+                missing_files = sorted(set(expected_filenames.keys()) - set(disk_json_names))
+                if strict and unexpected_files:
+                    raise ValueError(
+                        f"[{bench}/{arm}] Unexpected/stale JSON files in {arm_dir}: {unexpected_files}"
+                    )
+                if strict and missing_files:
+                    raise ValueError(
+                        f"[{bench}/{arm}] Missing expected video checkpoint(s) in {arm_dir}: {missing_files}"
+                    )
+                files_to_load = [arm_dir / fname for fname in sorted(expected_filenames.keys()) if (arm_dir / fname).exists()]
+            else:
+                files_to_load = [arm_dir / fname for fname in disk_json_names]
+
+            for json_file in files_to_load:
+                payload = json.loads(json_file.read_text(encoding="utf-8"))
+                payloads_by_arm[arm].append(payload)
+                for rec in payload.get("records", []):
+                    raw_records.append(rec)
+                    all_records.append(rec)
+
+        expected_keys: set[tuple[str, float, str]] | None = None
+        expected_ids: set[str] | None = None
+        if mdata is not None:
+            expected_ids = {
+                str(q["sample_id"])
+                for ep in episodes
+                for q in ep.get("questions", [])
+            }
+            diag_map: dict[str, list[str]] = {}
+            for arm in target_arms:
+                # Derive expected read-only diagnostic arms strictly from ARM_SPECS plan,
+                # NEVER inferring from observed records in loaded payloads.
+                planned_alts = tuple(ARM_SPECS.get(arm, {}).get("alt_mass_bias_modes", ()))
+                if planned_alts:
+                    diag_map[arm] = [f"{arm}_{ak}" for ak in planned_alts]
+            expected_keys = build_expected_plan(
+                episodes,
+                modes=target_arms,
+                delays_override=delays_override,
+                zero_delay_only_modes=("full_t0",),
+                diagnostic_modes_by_base=diag_map,
             )
+
+        benchmarks_summary[bench] = aggregate_benchmark_records(
+            bench,
+            raw_records,
+            video_payloads_by_arm=payloads_by_arm,
+            expected_sample_ids=expected_ids if not any(
+                len({tuple(q.get("delays_seconds", [])) for ep in episodes for q in ep.get("questions", [])}) > 1
+                for _ in (0,)
+            ) else None,
+            expected_keys=expected_keys,
+            expected_arms=target_arms,
+            expected_video_ids=expected_vids if mdata is not None else None,
+            strict=strict,
+            n_boot=n_boot,
+            n_perm=n_perm,
+        )
 
     records_path = output_dir / "records.jsonl"
     tmp_jsonl = records_path.with_suffix(".jsonl.tmp")
@@ -1339,8 +1610,60 @@ def _cmd_run(args: argparse.Namespace) -> None:
     for arm in arms:
         (output_dir / "raw" / bench / arm).mkdir(parents=True, exist_ok=True)
 
-    # Determine pending (episode, arms_needed) so each video is decoded/preprocessed ONCE
-    # and shared bit-identically across all arms, with background CPU prefetching!
+    tok_meta = compute_effective_max_new_tokens(
+        episodes,
+        base_default=model_cfg.max_new_tokens,
+        override=int(args.max_new_tokens),
+    )
+    arm_identities: dict[str, str] = {}
+    for arm in arms:
+        arm_spec = ARM_SPECS[arm]
+        _, digest = compute_run_identity(
+            runner="run_llava",
+            stage=bench,
+            arm=arm,
+            mode=str(arm_spec["mode"]),
+            manifest_path_or_dict=Path(args.manifest),
+            episodes=episodes,
+            delays_override=delays_override,
+            only_zero_delay=(str(arm_spec["mode"]) == "full_t0"),
+            model_config=model_cfg,
+            memory_config=mem_cfgs[arm],
+            seed=model_cfg.seed,
+            fps=float(args.fps),
+            preprocessing_mode="llava_ov_constant_fps",
+            raw_token_cap=int(spec["raw_token_cap"]),
+            resolution={"tokens_per_frame": 196},
+            budget_tokens=int(spec["budget_tokens"]),
+            prompt_style="manifest_default",
+            base_max_new_tokens=tok_meta["base_default_max_new_tokens"],
+            effective_max_new_tokens=tok_meta["effective_max_new_tokens_values"],
+            alt_mass_bias_modes=arm_spec["alt_mass_bias_modes"],
+            extra_code_paths=[Path(__file__)],
+            extra={"mass_bias_override": arm_spec["mass_bias_override"]},
+        )
+        arm_identities[arm] = digest
+
+    append_launch_provenance(
+        output_dir / "launch_provenance.json",
+        {
+            "benchmark": bench,
+            "manifest": str(args.manifest),
+            "arms": arms,
+            "max_videos": int(args.max_videos) if args.max_videos is not None else None,
+            "active_video_ids": [str(ep["video_id"]) for ep in episodes],
+            "delays_override": delays_override,
+            "fps": float(args.fps),
+            "model_id": args.model_id,
+            "dtype": args.dtype,
+            "overwrite": bool(args.overwrite),
+            "identity_sha256_by_arm": arm_identities,
+            **tok_meta,
+            "git_commit": _git_head(REPO_ROOT),
+        },
+    )
+
+    # Determine pending (episode, arms_needed) with strict identity validation on resume.
     pending: list[tuple[int, dict[str, Any], list[str]]] = []
     for idx, ep in enumerate(episodes):
         vid = str(ep["video_id"])
@@ -1348,7 +1671,13 @@ def _cmd_run(args: argparse.Namespace) -> None:
         for arm in arms:
             out_file = output_dir / "raw" / bench / arm / f"{safe_video_filename(vid)}.json"
             if out_file.exists() and not args.overwrite:
-                print(f"SKIP {bench}/{arm} [{idx + 1}/{len(episodes)}] {vid} (cached)", flush=True)
+                validate_checkpoint_for_resume(
+                    out_file,
+                    arm_identities[arm],
+                    expected_video_id=vid,
+                    expected_mode=arm,
+                )
+                print(f"SKIP {bench}/{arm} [{idx + 1}/{len(episodes)}] {vid} (verified cached)", flush=True)
             else:
                 needed.append(arm)
         if needed:
@@ -1400,7 +1729,7 @@ def _cmd_run(args: argparse.Namespace) -> None:
                     delays_override=delays_override,
                     pre_prepared=bundle,
                 )
-                atomic_json(out_file, res)
+                write_checkpoint_atomic(out_file, res, identity_sha256=arm_identities[arm])
                 print(
                     f"DONE {bench}/{arm} [{idx + 1}/{len(episodes)}] {vid} "
                     f"records={len(res['records'])} ingest_s={res['total_ingestion_seconds']:.1f}",
@@ -1416,10 +1745,19 @@ def _cmd_aggregate(args: argparse.Namespace) -> None:
         bench, path = pair.split("=", 1)
         manifests[bench] = Path(path)
     vm_meta = json.loads(Path(args.vm_metadata).read_text(encoding="utf-8")) if args.vm_metadata else None
+    expected_arms_map: dict[str, list[str]] | None = None
+    if getattr(args, "expected_arms", None):
+        expected_arms_map = {}
+        for pair in args.expected_arms:
+            b, a_csv = pair.split("=", 1)
+            expected_arms_map[b] = [x.strip() for x in a_csv.split(",") if x.strip()]
     summary = aggregate_study(
         Path(args.output_dir),
         benchmarks=args.benchmarks,
         manifests=manifests,
+        expected_arms=expected_arms_map,
+        max_videos=getattr(args, "max_videos", None),
+        delays_override=[float(x) for x in args.delays] if getattr(args, "delays", None) else None,
         vm_metadata=vm_meta,
         n_boot=int(args.n_boot),
         n_perm=int(args.n_perm),
@@ -1467,6 +1805,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_agg.add_argument("--output-dir", required=True)
     p_agg.add_argument("--benchmarks", nargs="+", choices=sorted(BENCHMARK_SPECS), default=["ovo_59q", "rvs_ego_36q"])
     p_agg.add_argument("--manifests", nargs="*", help="bench=path pairs for strict sample_id checks")
+    p_agg.add_argument("--expected-arms", nargs="*", default=None, help="bench=arm1,arm2,... pairs for strict arm checks")
+    p_agg.add_argument("--max-videos", type=int, default=None)
+    p_agg.add_argument("--delays", nargs="+", type=float, default=None)
     p_agg.add_argument("--vm-metadata", default=None)
     p_agg.add_argument("--n-boot", type=int, default=10_000)
     p_agg.add_argument("--n-perm", type=int, default=10_000)
