@@ -1,0 +1,61 @@
+name: ProtoKV CPU Verification
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TOKENIZERS_PARALLELISM: "false"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+jobs:
+  cpu-verify:
+    name: Static Checks & Full CPU Pytest
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system tools (ffmpeg for synthetic video tests)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: pyproject.toml
+
+      - name: Install explicit pinned CPU dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu \
+            "torch==2.6.0" "torchvision==0.21.0"
+          python -m pip install \
+            "transformers==4.57.3" \
+            "accelerate>=1,<2" \
+            "Pillow>=10" \
+            "numpy>=1.26,<3" \
+            "matplotlib>=3.9" \
+            "pytest>=8" \
+            "ruff>=0.9"
+          python -m pip install --no-deps -e .
+
+      - name: Static syntax and undefined-name checks (ruff + py_compile)
+        run: |
+          ruff check --select E9,F63,F7,F82 src scripts tests
+          python -m compileall -q -f src scripts tests
+
+      - name: Run full CPU pytest suite (guardrails, reference, and unit tests)
+        run: |
+          PYTHONPATH=src python -m pytest -ra --tb=short
