@@ -1,4 +1,4 @@
-"""Plot the previously measured RVS accuracies. No inference or network access."""
+"""Rebuild the README chart from the published RVS results, without inference."""
 
 import csv
 from pathlib import Path
@@ -7,91 +7,89 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib.patches import Patch
 
 ROOT = Path(__file__).resolve().parents[1]
-INK = "#152F44"
-MUTED = "#496072"
+MODEL = "Qwen2.5-VL-7B"
+BUDGET = 24_000
+INK = "#17263B"
+MUTED = "#51627A"
 SERIES = [
-    ("swa", "Sliding window", "#14726A", "o"),
-    ("protokv", "ProtoKV", "#B43B25", "s"),
+    ("swa", "Sliding window attention (SWA)", "#233E67"),
+    ("protokv", "ProtoKV", "#009985"),
 ]
 
 
 def main():
     with (ROOT / "results/accuracy.csv").open(encoding="utf-8") as stream:
-        data = list(csv.DictReader(stream))
-    fig, axes = plt.subplots(1, 2, figsize=(11.2, 4.5), sharey=True)
-    fig.subplots_adjust(left=0.076, right=0.977, top=0.71, bottom=0.182, wspace=0.15)
+        data = [
+            row
+            for row in csv.DictReader(stream)
+            if row["model"] == MODEL and int(row["budget_tokens"]) == BUDGET
+        ]
+
+    fig, axes = plt.subplots(1, 2, figsize=(12, 5.35), sharey=True)
+    fig.subplots_adjust(left=0.064, right=0.98, top=0.646, bottom=0.122, wspace=0.14)
     fig.text(
-        0.027,
-        0.904,
-        "Accuracy as the question is delayed",
-        fontsize=17,
-        weight="bold",
-        color=INK,
+        0.028, 0.90, "Accuracy by question delay", fontsize=18, weight="bold", color=INK
     )
     fig.text(
-        0.028,
-        0.838,
-        "Qwen2.5-VL-7B    /    24,000 visual tokens    /    Independent reproduction",
-        fontsize=10,
+        0.029,
+        0.826,
+        f"{MODEL}  ·  Visual memory budget of {BUDGET:,} tokens",
+        fontsize=11.5,
         color=MUTED,
     )
+    fig.legend(
+        handles=[Patch(color=color, label=label) for _, label, color in SERIES],
+        loc="center right",
+        bbox_to_anchor=(0.982, 0.89),
+        ncol=2,
+        frameon=False,
+        labelcolor=INK,
+        fontsize=12,
+        handlelength=1,
+        handletextpad=0.5,
+        columnspacing=1.5,
+    )
+    fig.add_artist(plt.Line2D([0.028, 0.972], [0.774, 0.774], color="#D4DCE5", lw=1))
+
     for ax, (task, videos) in zip(axes, [("RVS-Ego", 6), ("RVS-Movie", 8)]):
-        rows = [
-            r for r in data if r["benchmark"] == task and r["model"] == "Qwen2.5-VL-7B"
-        ]
-        delays = [int(r["delay_minutes"]) for r in rows]
-        ax.set_title(task, loc="left", pad=11, fontsize=13, color=INK, weight="bold")
+        rows = sorted(
+            (row for row in data if row["benchmark"] == task),
+            key=lambda row: int(row["delay_minutes"]),
+        )
+        delays = [int(row["delay_minutes"]) for row in rows]
+        (questions,) = {row["questions"] for row in rows}
+        ax.set_title(task, loc="left", pad=12, fontsize=15, weight="bold", color=INK)
         ax.set_title(
-            f"{rows[0]['questions']} questions across {videos} videos",
+            f"{questions} questions across {videos} videos",
             loc="right",
-            pad=12,
-            fontsize=9,
+            pad=13,
+            fontsize=11.5,
             color=MUTED,
         )
-        ax.set_yticks(range(0, 71, 10))
+
         ax.set_ylim(0, 70)
-        ax.set_xticks(delays)
-        ax.set_xlim(-0.035 * delays[-1], 1.2 * delays[-1])
+        ax.set_yticks(range(0, 61, 20), [f"{tick}%" for tick in range(0, 61, 20)])
+        ax.set_xticks(range(len(rows)), [f"{delay} min" for delay in delays])
+        ax.set_xlim(-0.5, len(rows) - 0.5)
         ax.set_axisbelow(True)
-        ax.grid(axis="y", color="#DFE6EB", linewidth=0.85)
-        ax.tick_params(colors=MUTED, length=0, labelsize=9, pad=6)
+        ax.grid(axis="y", color="#DFE5EC", lw=0.9)
         ax.spines[:].set_visible(False)
-        ax.set_xlabel("Question delay (minutes)", color=MUTED, fontsize=10, labelpad=9)
-        for key, label, color, marker in SERIES:
-            values = [float(r[f"accuracy_{key}_pct"]) for r in rows]
-            ax.plot(
-                delays,
-                values,
-                label=label,
-                color=color,
-                lw=2.5,
-                marker=marker,
-                ms=7,
-                markeredgecolor="white",
-                markeredgewidth=1.2,
+        ax.tick_params(colors=MUTED, length=0, labelsize=11, pad=8)
+
+        # Keep the method order fixed at every delay, even when the scores cross.
+        for offset, (key, _, color) in zip((-0.20, 0.20), SERIES):
+            values = [float(row[f"accuracy_{key}_pct"]) for row in rows]
+            bars = ax.bar(
+                [i + offset for i in range(len(rows))], values, width=0.32, color=color
             )
-            ax.annotate(
-                f"{values[-1]:.1f}%",
-                (delays[-1], values[-1]),
-                xytext=(9, 0),
-                textcoords="offset points",
-                va="center",
-                color=color,
-                weight="bold",
-                size=10,
+            ax.bar_label(
+                bars, fmt="%.1f", padding=4, fontsize=11, color=INK, weight="bold"
             )
-    axes[0].set_ylabel("Accuracy (%)", color=MUTED, labelpad=9, fontsize=10)
-    fig.legend(
-        *axes[0].get_legend_handles_labels(),
-        frameon=False,
-        ncol=2,
-        loc="upper right",
-        bbox_to_anchor=(0.99, 0.95),
-        labelcolor=INK,
-    )
-    fig.savefig(ROOT / "results/delay.png", dpi=160, facecolor="white")
+
+    fig.savefig(ROOT / "results/delay.png", dpi=200, facecolor="white")
     plt.close(fig)
 
 

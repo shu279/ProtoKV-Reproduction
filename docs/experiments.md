@@ -1,6 +1,6 @@
 # Running the experiments
 
-Start with the [installation and CPU check](../README.md#try-it-on-cpu). Run commands from the repository root with the environment activated. Install `ffmpeg` and `ffprobe` for video decoding and duration checks. The inference examples require CUDA, access to the model weights and substantial GPU memory. I used one A100 40 GB per worker. You can run manifest preparation, plotting, tests and the sensitivity plan on CPU.
+Start with the [installation and CPU check](../README.md#demo). Run commands from the repository root with the environment activated. Install `ffmpeg` and `ffprobe` for video decoding and duration checks. The inference examples require CUDA, access to the model weights and substantial GPU memory. I used one A100 40 GB per worker. You can run manifest preparation, plotting, tests and the sensitivity plan on CPU.
 
 The original measurements are in [accuracy.csv](../results/accuracy.csv) and [ablation.csv](../results/ablation.csv). Regenerate the comparison chart with `python scripts/plot_results.py`. This command reads the CSV and requires no inference.
 
@@ -47,14 +47,19 @@ python scripts/run_rvs.py build-manifests \
   --rvs-ego-frames data/rvs_ego/frames --output-dir runs/manifests
 ```
 
-This example evaluates RVS-Movie. For RVS-Ego, change the dataset variable to `rvs_ego` and set the sampling rate for your frames. The judge uses a local Qwen model and the Flash-VStream rubric for free-text answers. Inspect the spot checks before interpreting the combined accuracy.
+The [README figure](../README.md#delayed-video-questions) uses fixed frame rates with no input token cap. Both methods have a 24,000-token visual memory budget at query time. The example below evaluates RVS-Movie at 1 fps and includes a separate query-time bias variant. Only SWA and standard ProtoKV appear in the figure.
+
+For RVS-Ego, set `dataset=rvs_ego` and replace the last line of the `stage2-sweep` command with `--fps 0.5 --max-videos 6 --alt-mass-bias`. Passing the last flag without values disables the extra variants. The reported subset used the first six videos in the evaluation manifest. Check the video IDs and question counts if you build a new manifest.
+
+The judge uses a local Qwen model and the Flash-VStream rubric for free-text answers. Inspect the spot checks before interpreting the combined accuracy.
 
 ```bash
 dataset=rvs_movie
 manifest="runs/manifests/${dataset}_3type_official_flash_vstream.json"
 out="runs/$dataset"
 python scripts/run_rvs.py stage2-sweep --manifest "$manifest" --output "$out" \
-  --fps 1 --preprocessing-mode infinipot_49920 --max-new-tokens 128
+  --preprocessing-mode constant_fps_uncapped --max-new-tokens 128 \
+  --fps 1 --alt-mass-bias split_log_mass
 python scripts/run_rvs.py judge --run-dir "$out" --output-dir "$out/judge" \
   --judge-cache "$out/cache.json"
 python scripts/run_rvs.py analyze \
